@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import MacUse
 
-/// Answers each request by the model in its body, so a test scripts d1.2-ultra and Jev separately.
+/// Answers each request by the model in its body, so a test scripts drex-max-v2 and d1.3-ultra separately.
 private final class ScriptedDecisionHTTP: URLProtocol {
     struct Reply { var status = 200; var body: [String: Any] = [:]; var error: URLError? = nil }
     private static let lock = NSLock()
@@ -68,7 +68,7 @@ private actor EscalationJev: JevTransport {
         var distribution = Dictionary(uniqueKeysWithValues: keys.map { ($0, 0.0) })
         distribution[pick.choice] = pick.probability
         if let other = keys.first(where: { $0 != pick.choice }) { distribution[other] = 1 - pick.probability }
-        return ["engine": "liquid/d1.2-ultra-20261116", "answers": [
+        return ["engine": "nace-ai/drex-max-v2-20261214", "answers": [
             "next": ["choice": pick.choice, "probabilities": distribution, "confidence": pick.confidence],
             "complete": ["noul": 0.0], "consequential": ["noul": consequential], "authorized": ["noul": authorized],
         ]]
@@ -95,36 +95,36 @@ final class DecisionRoutingTests: XCTestCase {
 
     override func tearDown() { ScriptedDecisionHTTP.script([:]) }
 
-    func testD12UltraAnswersAndNamesTheModelThatServedIt() async throws {
-        ScriptedDecisionHTTP.script(["liquid/d1.2-ultra": .init(body: answered.merging(["model": "liquid/d1.2-ultra-20261116"]) { $1 })])
+    func testDrexMaxAnswersAndNamesTheModelThatServedIt() async throws {
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(body: answered.merging(["model": "nace-ai/drex-max-v2-20261214"]) { $1 })])
         let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
         defer { session.invalidateAndCancel() }
         let response = try await client.evaluate(request)
-        XCTAssertEqual(response["engine"] as? String, "liquid/d1.2-ultra-20261116")
+        XCTAssertEqual(response["engine"] as? String, "nace-ai/drex-max-v2-20261214")
         XCTAssertNil(response["fallback_reason"])
-        XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["liquid/d1.2-ultra"])
-        // A text decision gets a short primary timeout so a stuck d1.2-ultra still leaves time for Jev.
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["nace-ai/drex-max-v2"])
+        // A text decision gets a short primary timeout so a stuck drex-max-v2 still leaves time for d1.3-ultra.
         XCTAssertEqual(ScriptedDecisionHTTP.calls.first?.timeout, 5)
     }
 
-    func testUnreachableD12UltraFallsBackToJevAndSaysWhy() async throws {
+    func testUnreachableDrexMaxFallsBackToLiquidAndSaysWhy() async throws {
         for failure in [ScriptedDecisionHTTP.Reply(status: 503), .init(status: 429), .init(status: 404),
                         .init(error: URLError(.timedOut)), .init(error: URLError(.cannotConnectToHost))] {
-            ScriptedDecisionHTTP.script(["liquid/d1.2-ultra": failure, "typesafe/jev-1.14": .init(body: answered)])
+            ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": failure, "liquid/d1.3-ultra": .init(body: answered)])
             let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
             let response = try await client.evaluate(request)
             session.invalidateAndCancel()
-            XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["liquid/d1.2-ultra", "typesafe/jev-1.14"])
-            XCTAssertEqual(response["engine"] as? String, "typesafe/jev-1.14")
+            XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["nace-ai/drex-max-v2", "liquid/d1.3-ultra"])
+            XCTAssertEqual(response["engine"] as? String, "liquid/d1.3-ultra")
             let reason = try XCTUnwrap(response["fallback_reason"] as? String)
-            XCTAssertTrue(reason.hasPrefix("liquid/d1.2-ultra "), reason)
+            XCTAssertTrue(reason.hasPrefix("nace-ai/drex-max-v2 "), reason)
             XCTAssertEqual((response["answers"] as? [String: [String: Any]])?["q"]?["noul"] as? Double, 0.9)
         }
     }
 
-    func testRejectedRequestFailsLoudInsteadOfHidingTheBugBehindJev() async throws {
+    func testRejectedRequestFailsLoudInsteadOfHidingTheBugBehindFallback() async throws {
         for status in [400, 401, 402, 422] {
-            ScriptedDecisionHTTP.script(["liquid/d1.2-ultra": .init(status: status), "typesafe/jev-1.14": .init(body: answered)])
+            ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(status: status), "liquid/d1.3-ultra": .init(body: answered)])
             let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
             do {
                 _ = try await client.evaluate(request)
@@ -133,12 +133,12 @@ final class DecisionRoutingTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains("HTTP \(status)"), String(describing: error))
             }
             session.invalidateAndCancel()
-            XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["liquid/d1.2-ultra"])
+            XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["nace-ai/drex-max-v2"])
         }
     }
 
     func testBothModelsDownIsAnErrorNamingBoth() async throws {
-        ScriptedDecisionHTTP.script(["liquid/d1.2-ultra": .init(status: 503), "typesafe/jev-1.14": .init(status: 502)])
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(status: 503), "liquid/d1.3-ultra": .init(status: 502)])
         let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
         defer { session.invalidateAndCancel() }
         do {
@@ -146,7 +146,7 @@ final class DecisionRoutingTests: XCTestCase {
             XCTFail("Two unreachable models must not produce a decision")
         } catch {
             let text = String(describing: error)
-            XCTAssertTrue(text.contains("liquid/d1.2-ultra HTTP 503") && text.contains("typesafe/jev-1.14 HTTP 502"), text)
+            XCTAssertTrue(text.contains("nace-ai/drex-max-v2 HTTP 503") && text.contains("liquid/d1.3-ultra HTTP 502"), text)
         }
     }
 
@@ -163,14 +163,14 @@ final class DecisionRoutingTests: XCTestCase {
     }
 
     func testImageRequestKeepsItsImageOnFallbackAndGetsALongerTimeout() async throws {
-        ScriptedDecisionHTTP.script(["liquid/d1.2-ultra": .init(status: 503), "typesafe/jev-1.14": .init(body: answered)])
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(status: 503), "liquid/d1.3-ultra": .init(body: answered)])
         let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
         defer { session.invalidateAndCancel() }
         let state = JevDecision.stateWithImage(["goal": "Click Save"], image: "data:image/png;base64,AAAA")
         _ = try await client.evaluate(["state": state, "questions": request["questions"]!])
         let calls = ScriptedDecisionHTTP.calls
         XCTAssertEqual(calls.first?.timeout, 10)
-        // Jev on OpenRouter reads images up to 1024 px, so the fallback decides from the same evidence.
+        // d1.3-ultra on OpenRouter reads images up to 1024 px, so the fallback decides from the same evidence.
         for call in calls {
             let parts = try XCTUnwrap(call.body["state"] as? [Any])
             XCTAssertEqual(((parts.first as? [String: Any])?["image_url"] as? [String: String])?["url"], "data:image/png;base64,AAAA")
@@ -199,7 +199,7 @@ final class DecisionRoutingTests: XCTestCase {
         XCTAssertEqual(proposal.label, "Save")
         XCTAssertEqual(proposal.imageAttached, true)
         XCTAssertEqual(proposal.jsonObject()["image_attached"] as? Bool, true)
-        XCTAssertEqual(proposal.engine, "liquid/d1.2-ultra-20261116")
+        XCTAssertEqual(proposal.engine, "nace-ai/drex-max-v2-20261214")
         XCTAssertEqual(shots.count, 1)
         // One request carries both: the image first, then the same labels a text decision would get.
         let requests = await model.requests
@@ -289,7 +289,7 @@ final class DecisionRoutingTests: XCTestCase {
         let text = try XCTUnwrap((result["content"] as? [[String: Any]])?.first?["text"] as? String)
         let proposal = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
         XCTAssertEqual(proposal["image_attached"] as? Bool, true)
-        XCTAssertEqual(proposal["engine"] as? String, "liquid/d1.2-ultra-20261116")
+        XCTAssertEqual(proposal["engine"] as? String, "nace-ai/drex-max-v2-20261214")
         XCTAssertEqual(backend.screenshotArguments?["target_pid"] as? Int, 123)
         XCTAssertEqual(backend.screenshotArguments?["target_window_id"] as? Int, 9)
         XCTAssertEqual(backend.screenshotArguments?["max_image_dimension"] as? Int, 1024)

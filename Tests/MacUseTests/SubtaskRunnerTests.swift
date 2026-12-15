@@ -472,7 +472,7 @@ final class SubtaskRunnerTests: XCTestCase {
         let backend = FakeBackend(trees: [observation(token: "t0", children: [button("ax_1", "Save")])])
         let transport = FakeTransport { request, _ in answer(request, "CLICK", target: "NONE") }
         let result = await runner(backend, transport).run(target: target, subtask: try subtask(), dryRun: false)
-        // d1.2-ultra rejects a one-option choice with HTTP 422, and NONE lets the model refuse the only control.
+        // Some decision models reject a one-option choice with HTTP 422, and NONE lets the model refuse the only control.
         let questions = try XCTUnwrap(transport.requests.first?["questions"] as? [String: [String: Any]])
         XCTAssertEqual((questions["target"]?["criteria"] as? [String: String])?.keys.sorted(), ["NONE", "ax_1"])
         XCTAssertEqual(result["status"] as? String, "NEEDS_AGENT")
@@ -499,15 +499,15 @@ final class SubtaskRunnerTests: XCTestCase {
         ])
         let transport = FakeTransport { request, index in
             var reply = index == 0 ? answer(request, "CLICK", target: "ax_1") : answer(request, "DONE")
-            reply["engine"] = "typesafe/jev-1.14"
-            reply["fallback_reason"] = "liquid/d1.2-ultra HTTP 503"
+            reply["engine"] = "liquid/d1.3-ultra"
+            reply["fallback_reason"] = "nace-ai/drex-max-v2 HTTP 503"
             return reply
         }
         let result = await runner(backend, transport).run(target: target, subtask: try subtask(), dryRun: false)
         XCTAssertEqual(result["status"] as? String, "SUBTASK_COMPLETE")
         let history = try XCTUnwrap(result["history"] as? [[String: Any]])
-        XCTAssertEqual(history.first?["engine"] as? String, "typesafe/jev-1.14")
-        XCTAssertEqual(history.first?["fallback_reason"] as? String, "liquid/d1.2-ultra HTTP 503")
+        XCTAssertEqual(history.first?["engine"] as? String, "liquid/d1.3-ultra")
+        XCTAssertEqual(history.first?["fallback_reason"] as? String, "nace-ai/drex-max-v2 HTTP 503")
     }
 
     func testRunnerStopsBeforeSecondStepWhenEscStopRequested() async throws {

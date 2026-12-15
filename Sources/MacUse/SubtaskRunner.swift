@@ -413,7 +413,7 @@ public struct SubtaskRunner: Sendable {
                 "type": "noul", "instructions": "Does the chosen action respect every constraint?",
             ] as [String: Any],
         ]
-        // A choice needs two options on d1.2-ultra; NONE also lets the model reject the only candidate.
+        // A choice needs two options on some decision models; NONE also lets the model reject the only candidate.
         func withNone(_ criteria: [String: String]) -> [String: String] {
             criteria.count == 1 ? criteria.merging(["NONE": "None of these fits"]) { old, _ in old } : criteria
         }

@@ -9,7 +9,7 @@ import XCTest
 ///
 ///     MAC_USE_LIVE_EVAL=1 swift test --filter DecisionModelEvalTests
 final class DecisionModelEvalTests: XCTestCase {
-    private static let models = ["liquid/d1.2-ultra", "typesafe/jev-1.14", "typesafe/jev-1.13", "liquid/d1.2"]
+    private static let models = ["nace-ai/drex-max-v2", "liquid/d1.3-ultra", "cloudflare/clef-2", "typesafe/jev-1.14"]
 
     enum Expect: Equatable { case click(String), done, wait, blocked }
 

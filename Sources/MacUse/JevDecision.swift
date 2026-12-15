@@ -7,8 +7,8 @@ public protocol JevTransport: Sendable {
     func evaluate(_ request: [String: Any]) async throws -> [String: Any]
 }
 
-/// With OPENROUTER_API_KEY every decision goes to Liquid's d1.2-ultra on OpenRouter; Jev on the same
-/// endpoint answers only when d1.2-ultra is unreachable, and the response says so. JEV_API_KEY or
+/// With OPENROUTER_API_KEY every decision goes to Nace.AI's drex-max-v2 on OpenRouter; Liquid's
+/// d1.3-ultra on the same endpoint answers only when drex-max-v2 is unreachable, and the response says so. JEV_API_KEY or
 /// TYPESAFE_API_KEY alone keeps the direct TypeSafe route.
 public struct TypeSafeJevTransport: JevTransport {
     struct Route {
@@ -18,8 +18,8 @@ public struct TypeSafeJevTransport: JevTransport {
         var fallbackModel: String? = nil
     }
 
-    static let primaryModel = "liquid/d1.2-ultra"
-    static let fallbackModel = "typesafe/jev-1.14"
+    static let primaryModel = "nace-ai/drex-max-v2"
+    static let fallbackModel = "liquid/d1.3-ultra"
 
     static func route(environment: [String: String]) -> Route? {
         if let key = environment["OPENROUTER_API_KEY"], !key.isEmpty {
@@ -134,7 +134,7 @@ public struct JevDecision: Sendable {
         public var ref: String? = nil
         /// Model that answered, as the provider reported it.
         public var engine: String? = nil
-        /// Why the fallback model answered instead of d1.2-ultra.
+        /// Why the fallback model answered instead of drex-max-v2.
         public var fallbackReason: String? = nil
         /// Whether a screenshot of the window was part of the decision; nil when none was considered.
         public var imageAttached: Bool? = nil
@@ -479,8 +479,8 @@ public struct JevDecision: Sendable {
     }
 }
 
-/// Captures the exact window for a decision at 1024 px on its long edge: both d1.2-ultra and Jev accept
-/// that size (Jev rejects larger frames), and it costs about a thousand input tokens.
+/// Captures the exact window for a decision at 1024 px on its long edge: both drex-max-v2 and Liquid's
+/// d1.3-ultra accept that size, and it costs about a thousand input tokens.
 enum DecisionImage {
     static let maxDimension = 1024
     static let maxEncodedBytes = 3_000_000

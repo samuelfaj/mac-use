@@ -354,7 +354,7 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
         case "move_cursor": return "Window scope reports an overlay position only, without moving real pointer. Desktop scope warps real pointer in screen points."
         case "get_cursor_position": return "Return real cursor position in screen points."
         case "invoke_menu": return "Walk app AX menu titles one level at a time, refusing missing, ambiguous or disabled items; press final item without activation."
-        case "verify_state": return "Evaluate deterministic window checks plus expect.criteria (1-8 natural-language checks, at most 200 characters each). One cheap decision-model request (liquid/d1.2-ultra, Jev on fallback) over filtered AX labels/roles, the scrubbed title and the window screenshot (1024 px; none with a secure field), never field values as text. No key returns unknown with filtered evidence for the session LLM. Return pass, fail or unknown per check, with engine and image_attached."
+        case "verify_state": return "Evaluate deterministic window checks plus expect.criteria (1-8 natural-language checks, at most 200 characters each). One cheap decision-model request (nace-ai/drex-max-v2, liquid/d1.3-ultra on fallback) over filtered AX labels/roles, the scrubbed title and the window screenshot (1024 px; none with a secure field), never field values as text. No key returns unknown with filtered evidence for the session LLM. Return pass, fail or unknown per check, with engine and image_attached."
         default: return nil
         }
     }

@@ -76,16 +76,16 @@ final class JevDecisionTests: XCTestCase {
 
     private var safeObservation: String { observation.replacingOccurrences(of: "\"Send\"", with: "\"Save\"") }
 
-    func testOpenRouterKeyAlwaysRoutesToD12UltraWithJevFallback() throws {
+    func testOpenRouterKeyAlwaysRoutesToDrexMaxWithLiquidFallback() throws {
         XCTAssertNil(TypeSafeJevTransport.route(environment: [:]))
         let openRouter = try XCTUnwrap(TypeSafeJevTransport.route(environment: ["OPENROUTER_API_KEY": "or-key"]))
         XCTAssertEqual(openRouter.url.absoluteString, "https://openrouter.ai/api/alpha/decisions")
-        XCTAssertEqual(openRouter.model, "liquid/d1.2-ultra")
-        XCTAssertEqual(openRouter.fallbackModel, "typesafe/jev-1.14")
+        XCTAssertEqual(openRouter.model, "nace-ai/drex-max-v2")
+        XCTAssertEqual(openRouter.fallbackModel, "liquid/d1.3-ultra")
         XCTAssertEqual(openRouter.key, "or-key")
         // The owner chose OpenRouter for every decision, so a Jev key beside it must not win.
         let both = try XCTUnwrap(TypeSafeJevTransport.route(environment: ["OPENROUTER_API_KEY": "or-key", "TYPESAFE_API_KEY": "ts-key"]))
-        XCTAssertEqual(both.model, "liquid/d1.2-ultra")
+        XCTAssertEqual(both.model, "nace-ai/drex-max-v2")
         XCTAssertEqual(both.key, "or-key")
         // Without OpenRouter, a Jev key keeps the direct TypeSafe route and has nothing to fall back to.
         let direct = try XCTUnwrap(TypeSafeJevTransport.route(environment: ["TYPESAFE_API_KEY": "ts-key"]))
@@ -116,7 +116,7 @@ final class JevDecisionTests: XCTestCase {
                 }
             }
             let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            XCTAssertEqual(body?["model"] as? String, "liquid/d1.2-ultra")
+            XCTAssertEqual(body?["model"] as? String, "nace-ai/drex-max-v2")
             XCTAssertEqual((body?["state"] as? [String: String])?["goal"], "Click Save")
             requested.fulfill()
         }
