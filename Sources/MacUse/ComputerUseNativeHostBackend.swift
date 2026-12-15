@@ -442,6 +442,8 @@ public final class ComputerUseNativeActivityMonitor: @unchecked Sendable {
     private var mouseActivity: [ComputerUseNativeHostTarget: UInt64] = [:]
     private var activityOverflowedUntil: UInt64?
     private var lastPrunedAt: UInt64?
+    private var pendingEscape: UInt64?
+    private var stopRequests = 0
 
     public init(
         quietWindowNanoseconds: UInt64 = ComputerUseNativeActivityMonitor.quietWindowNanoseconds,
@@ -497,12 +499,31 @@ public final class ComputerUseNativeActivityMonitor: @unchecked Sendable {
         return .none
     }
 
+    /// Two presses within one second request a stop; the pending press is cleared on a pair.
+    public func recordEscape(at timestamp: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let pending = pendingEscape, timestamp >= pending, timestamp - pending <= 1_000_000_000 {
+            stopRequests += 1
+            pendingEscape = nil
+        } else {
+            pendingEscape = timestamp
+        }
+    }
+
+    public func stopRequestCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopRequests
+    }
+
     public func reset() {
         lock.lock()
         keyboardActivity.removeAll()
         mouseActivity.removeAll()
         activityOverflowedUntil = nil
         lastPrunedAt = nil
+        pendingEscape = nil
         lock.unlock()
     }
 
@@ -1871,17 +1892,6 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
     private static func parsedKey(_ value: Any?, modifiers: Any?) -> ParsedKey? {
         guard let name = value as? String,
               name.count == 1 || ["return", "tab", "space", "delete", "escape", "left", "right", "up", "down"].contains(name.lowercased()) else { return nil }
-        let upper = name.uppercased()
-        let keyCodes: [String: UInt16] = [
-            "A": 0, "S": 1, "D": 2, "F": 3, "H": 4, "G": 5, "Z": 6, "X": 7, "C": 8,
-            "V": 9, "B": 11, "Q": 12, "W": 13, "E": 14, "R": 15, "Y": 16, "T": 17,
-            "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25,
-            "7": 26, "8": 28, "0": 29, "O": 31, "U": 32, "I": 34, "P": 35,
-            "L": 37, "J": 38, "K": 40, "N": 45, "M": 46,
-            "return": 36, "tab": 48, "space": 49, "delete": 51, "escape": 53,
-            "left": 123, "right": 124, "down": 125, "up": 126,
-        ]
-        guard let keyCode = keyCodes[name.lowercased()] ?? keyCodes[upper] else { return nil }
         let values: [String]
         if let modifiers {
             guard let supplied = modifiers as? [String] else { return nil }
@@ -1890,19 +1900,9 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             values = []
         }
         guard values.count == Set(values).count,
-              values.allSatisfy({ ["command", "control", "option", "shift"].contains($0) }) else { return nil }
-        var flags: UInt64 = 0
-        for modifier in values {
-            switch modifier {
-            case "command": flags |= 1 << 20
-            case "control": flags |= 1 << 18
-            case "option": flags |= 1 << 19
-            case "shift": flags |= 1 << 17
-            default: return nil
-            }
-        }
-        if name != name.lowercased() && name.count == 1 { flags |= 1 << 17 }
-        return ParsedKey(keyCode: keyCode, flags: flags)
+              values.allSatisfy({ ["command", "control", "option", "shift"].contains($0) }),
+              let key = try? InputKey.parse(name, modifiers: values) else { return nil }
+        return ParsedKey(keyCode: UInt16(key.code), flags: key.flags.rawValue)
     }
 
     private static func finiteNumber(_ value: Any?) -> Double? {
@@ -2302,8 +2302,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 if axFrames[pid] == nil {
                     let app = AXUIElementCreateApplication(pid)
                     AXUIElementSetMessagingTimeout(app, 0.5)
-                    let windows = attribute(kAXWindowsAttribute as CFString, from: app)
-                        .flatMap(axElements(from:)) ?? []
+                    let windows = axWindows(of: app) ?? []
                     axFrames[pid] = windows.compactMap(frame(of:))
                 }
                 return axFrames[pid]!.contains { framesEqual($0, bounds) }
@@ -2558,6 +2557,11 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                     == ComputerUseNativeActivityMonitor.syntheticEventUserData
                 guard !synthetic else { return }
                 let timestamp = DispatchTime.now().uptimeNanoseconds
+                if type == .keyDown,
+                   event.getIntegerValueField(.keyboardEventKeycode) == 53,
+                   event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                    monitor.recordEscape(at: timestamp)
+                }
                 if type == .keyDown || type == .keyUp || type == .flagsChanged {
                     guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
                     monitor.record(.init(
@@ -2594,6 +2598,11 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
 
         public static func activityMonitoringAvailable() -> Bool {
             activityTap.start()
+        }
+
+        public static func stopRequestCount() -> Int {
+            _ = activityTap.start()
+            return activityMonitor.stopRequestCount()
         }
 
         public static func capture(target: ComputerUseNativeHostTarget) async -> ComputerUseNativeCaptureResult {
@@ -3536,6 +3545,31 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             return Unmanaged<AXValue>.fromOpaque(pointer).takeUnretainedValue()
         }
 
+        static func mergeWindows<T>(
+            primary: [T], fallbacks: () -> [T], equal: (T, T) -> Bool
+        ) -> [T] {
+            guard primary.isEmpty else { return primary }
+            var merged: [T] = []
+            for candidate in fallbacks() where !merged.contains(where: { equal($0, candidate) }) {
+                merged.append(candidate)
+            }
+            return merged
+        }
+
+        static func axWindows(of app: AXUIElement) -> [AXUIElement]? {
+            guard let windows = attribute(kAXWindowsAttribute as CFString, from: app)
+                    .flatMap(axElements(from:)) else { return nil }
+            return mergeWindows(primary: windows, fallbacks: {
+                var fallbacks: [AXUIElement] = []
+                if let main = elementAttribute(kAXMainWindowAttribute as CFString, from: app) { fallbacks.append(main) }
+                if let focused = elementAttribute(kAXFocusedWindowAttribute as CFString, from: app) { fallbacks.append(focused) }
+                fallbacks += children(of: app).filter {
+                    (attribute(kAXRoleAttribute as CFString, from: $0) as? String) == "AXWindow"
+                }
+                return fallbacks
+            }, equal: { CFEqual($0, $1) })
+        }
+
         static func exactAXWindow(target: ComputerUseNativeHostTarget) -> AXUIElement? {
             let quartzWindows = listWindows(bundleID: nil)
             guard let targetQuartzWindow = quartzWindows.first(where: { $0.target == target }) else {
@@ -3544,8 +3578,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             let bounds = targetQuartzWindow.bounds
             let targetTitle: String? = targetQuartzWindow.title
             let app = AXUIElementCreateApplication(target.pid)
-            guard let windows = attribute(kAXWindowsAttribute as CFString, from: app)
-                    .flatMap(axElements(from:)) else { return nil }
+            guard let windows = axWindows(of: app) else { return nil }
             let frameMatches = windows.filter { matches($0, bounds: bounds) }
             if frameMatches.count == 1 { return frameMatches[0] }
 

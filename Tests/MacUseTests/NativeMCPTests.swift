@@ -70,6 +70,16 @@ private struct SemanticSearchTestNode {
     let children: [SemanticSearchTestNode]?
 }
 
+private final class StopRequestSequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Int]
+    init(_ values: [Int]) { self.values = values }
+    func next() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return values.count > 1 ? values.removeFirst() : values[0]
+    }
+}
+
 final class NativeMCPTests: XCTestCase {
     // A wedged ScreenCaptureKit callback must not hold the per-PID lock forever.
     func testCaptureDeadlineReturnsNilWhenOperationNeverFinishes() async {
@@ -273,6 +283,31 @@ final class NativeMCPTests: XCTestCase {
         XCTAssertTrue(nested.isError)
         let empty = try await call(handler, "run_steps", ["steps": []])
         XCTAssertTrue(empty.isError)
+    }
+
+    func testRunStepsStopsBeforeNextStepWhenEscStopRequested() async throws {
+        // Esc twice is the user's stop; the step after it must not run.
+        let count = StopRequestSequence([0, 1])
+        let lock = FileManager.default.temporaryDirectory.appendingPathComponent("mac-use-tests-\(UUID().uuidString)/computer-use.lock")
+        let handler = ManagedComputerUseMCP(
+            queue: ComputerUseHostQueue(lockURL: lock), backend: ComputerUseQueuedPassthroughBackend(),
+            stopRequestCount: { count.next() })
+        let result = try await call(handler, "run_steps", [
+            "steps": [
+                ["tool": "click_element", "arguments": ["target_pid": 42, "target_window_id": 7, "expected_state_token": "t", "element_id": "ax_1"]],
+                ["tool": "click_element", "arguments": ["target_pid": 42, "target_window_id": 7, "expected_state_token": "t", "element_id": "ax_2"]],
+            ],
+        ])
+        XCTAssertTrue(result.isError)
+        let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.text.utf8)) as? [String: Any])
+        XCTAssertEqual(output["completed"] as? Int, 1)
+        XCTAssertEqual(output["failed_step"] as? Int, 1)
+        let results = try XCTUnwrap(output["results"] as? [[String: Any]])
+        XCTAssertEqual(results.count, 2)
+        XCTAssertEqual(results[0]["ok"] as? Bool, true)
+        XCTAssertEqual(results[1]["tool"] as? String, "click_element")
+        XCTAssertEqual(results[1]["ok"] as? Bool, false)
+        XCTAssertEqual(results[1]["text"] as? String, "stopped: the user pressed Esc twice")
     }
 
     func testToolsListContainsNativeAndBrowserTools() async throws {
@@ -1163,6 +1198,40 @@ final class NativeMCPTests: XCTestCase {
                 == ComputerUseNativeActivityMonitor.syntheticEventUserData
         ))
         XCTAssertEqual(monitor.activity(for: .init(pid: 42, windowID: 7)), .none)
+    }
+
+    func testTwoEscapesWithinOneSecondRequestStop() {
+        // Esc twice is the user's stop gesture; a slow pair or a third tap must not double-count it.
+        let close = ComputerUseNativeActivityMonitor()
+        close.recordEscape(at: 5_000)
+        close.recordEscape(at: 1_000_005_000)
+        XCTAssertEqual(close.stopRequestCount(), 1)
+
+        let slow = ComputerUseNativeActivityMonitor()
+        slow.recordEscape(at: 1_000)
+        slow.recordEscape(at: 1_500_000_001)
+        XCTAssertEqual(slow.stopRequestCount(), 0)
+
+        let quick = ComputerUseNativeActivityMonitor()
+        quick.recordEscape(at: 1_000)
+        quick.recordEscape(at: 2_000)
+        quick.recordEscape(at: 3_000)
+        XCTAssertEqual(quick.stopRequestCount(), 1)
+    }
+
+    func testAXWindowMergeUsesFallbacksOnlyWhenPrimaryIsEmpty() {
+        // Some apps return an empty AXWindows list; fallbacks must not duplicate or replace real windows.
+        let merged = ComputerUseNativeHostBackend.NativePlatform.mergeWindows(
+            primary: [] as [String], fallbacks: { ["main", "focused", "child", "main"] }, equal: ==)
+        XCTAssertEqual(merged, ["main", "focused", "child"])
+        let primary = ComputerUseNativeHostBackend.NativePlatform.mergeWindows(
+            primary: ["window"],
+            fallbacks: {
+                XCTFail("fallbacks must not be read when primary is non-empty")
+                return ["main"]
+            },
+            equal: ==)
+        XCTAssertEqual(primary, ["window"])
     }
 
     func testLockIsSharedWithRemoteCodeToPreventCrossServerInputRaces() {

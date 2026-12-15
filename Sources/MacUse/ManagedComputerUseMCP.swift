@@ -172,6 +172,7 @@ public struct ManagedComputerUseMCP: Sendable {
     private let desktop: any ComputerUseToolBackend
     private let input: any ComputerUseToolBackend
     private let sessions: SessionToolsBackend
+    private let stopRequestCount: @Sendable () -> Int
 
     public init(
         queue: ComputerUseHostQueue = .shared,
@@ -185,7 +186,10 @@ public struct ManagedComputerUseMCP: Sendable {
         jevTransport: any JevTransport = TypeSafeJevTransport(),
         desktop: any ComputerUseToolBackend = DesktopToolsBackend(),
         input: any ComputerUseToolBackend = InputToolsBackend(),
-        sessions: SessionToolsBackend = .shared
+        sessions: SessionToolsBackend = .shared,
+        stopRequestCount: @escaping @Sendable () -> Int = {
+            ComputerUseNativeHostBackend.NativePlatform.stopRequestCount()
+        }
     ) {
         self.queue = queue
         self.backend = backend
@@ -197,6 +201,7 @@ public struct ManagedComputerUseMCP: Sendable {
         self.desktop = desktop
         self.input = input
         self.sessions = sessions
+        self.stopRequestCount = stopRequestCount
         let replay = self
         sessions.replayDispatcher = { name, arguments in
             await replay.replayCall(name: name, arguments: arguments)
@@ -481,7 +486,13 @@ public struct ManagedComputerUseMCP: Sendable {
         }
         var results: [[String: Any]] = []
         var failed: Int?
+        let initialStopRequests = stopRequestCount()
         for (index, step) in steps.enumerated() {
+            if index > 0, stopRequestCount() != initialStopRequests {
+                results.append(["tool": step["tool"] as? String ?? "", "ok": false, "text": "stopped: the user pressed Esc twice"])
+                failed = index
+                break
+            }
             guard let tool = step["tool"] as? String, Self.callableToolNames.contains(tool),
                   !["run_steps", "run_subtask", "replay_trajectory"].contains(tool) else {
                 results.append(["tool": step["tool"] as? String ?? "", "ok": false, "text": "not a tool that can run as a step"])
@@ -544,7 +555,7 @@ public struct ManagedComputerUseMCP: Sendable {
         case "jev_decide":
             return "Prefer this cheap decision-model step over reading screenshots yourself. browser:true observes the owned Chrome tab without target_pid/window, sends labels only and proposes browser_act click only, with ref and state_token; never fill. Native mode needs target_pid and target_window_id and sends filtered labels plus the window screenshot (1024 px; none with a secure field; see image_attached). With a key, ask liquid/d1.2-ultra (Jev on fallback; see engine and fallback_reason) for one semantic action, WAIT, DONE, NEEDS_AGENT or BLOCKED, plus runner-up alternatives, risk signals and a BLOCKED reason for the session LLM to weigh. Without a key, return unambiguous labeled candidates for the session LLM to decide; no model call. Neither path posts input. The returned token is checked again before native mutation; labels, goal text and screenshots may contain private information."
         case "run_subtask":
-            return "Requires OPENROUTER_API_KEY or a Jev key. Run a bounded loop (max_actions) that observes the window, asks the decision model (liquid/d1.2-ultra, Jev on fallback; no screenshot) for one semantic step (CLICK, SET_VALUE, HOTKEY, WAIT, DONE, BLOCKED or NEEDS_INPUT), executes it natively and reobserves. Literal text comes only from inputs; secret_inputs are typed but never sent to the model or returned. Risky controls (delete, send, purchase, close) are withheld unless in allowed_risks. Stops with SUBTASK_COMPLETE, BLOCKED, NEEDS_INPUT, NEEDS_AGENT or DRY_RUN; stops on human activity."
+            return "Requires OPENROUTER_API_KEY or a Jev key. Run a bounded loop (max_actions) that observes the window, asks the decision model (liquid/d1.2-ultra, Jev on fallback; no screenshot) for one semantic step (CLICK, SET_VALUE, HOTKEY, WAIT, DONE, BLOCKED or NEEDS_INPUT), executes it natively and reobserves. Literal text comes only from inputs; secret_inputs are typed but never sent to the model or returned. Risky controls (delete, send, purchase, close) are withheld unless in allowed_risks. Stops with SUBTASK_COMPLETE, BLOCKED, NEEDS_INPUT, NEEDS_AGENT or DRY_RUN; stops on human activity. Pressing Esc twice within 1 s stops it before the next step."
         case "click_element":
             return "Press an AX element in the exact background target, by element_id (ax_<n> from the get_ui_tree of the observation whose token is passed) or by role and label."
         case "set_value":
@@ -566,7 +577,7 @@ public struct ManagedComputerUseMCP: Sendable {
         case "doctor":
             return "Permission and native-backend diagnostics."
         case "run_steps":
-            return "Run up to \(maximumSteps) tool calls in order in one round trip, stopping at the first that fails, then optionally read the window once (observe: the arguments of get_ui_tree). Use it to act and re-read together: steps:[{tool, arguments}]. Step results are text; a step cannot be run_steps, run_subtask or replay_trajectory."
+            return "Run up to \(maximumSteps) tool calls in order in one round trip, stopping at the first that fails, then optionally read the window once (observe: the arguments of get_ui_tree). Use it to act and re-read together: steps:[{tool, arguments}]. Step results are text; a step cannot be run_steps, run_subtask or replay_trajectory. Pressing Esc twice within 1 s stops it before the next step."
         case "cua_status":
             return "Read-only: report whether the cua CLI is installed and which cua Spaces are registered. When available, prefer a Space via the cua MCP server for tasks that do not need the user's real apps or sessions."
         default:

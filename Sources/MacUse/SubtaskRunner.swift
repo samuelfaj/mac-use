@@ -10,17 +10,22 @@ public struct SubtaskRunner: Sendable {
     private let transport: any JevTransport
     private let queue: ComputerUseHostQueue
     private let sleep: Sleep
+    private let stopRequestCount: @Sendable () -> Int
 
     public init(
         backend: any ComputerUseToolBackend,
         transport: any JevTransport,
         queue: ComputerUseHostQueue = .shared,
-        sleep: @escaping Sleep = { nanoseconds in _ = try? await Task.sleep(nanoseconds: nanoseconds) }
+        sleep: @escaping Sleep = { nanoseconds in _ = try? await Task.sleep(nanoseconds: nanoseconds) },
+        stopRequestCount: @escaping @Sendable () -> Int = {
+            ComputerUseNativeHostBackend.NativePlatform.stopRequestCount()
+        }
     ) {
         self.backend = backend
         self.transport = transport
         self.queue = queue
         self.sleep = sleep
+        self.stopRequestCount = stopRequestCount
     }
 
     static let defaultChords: [String: String] = [
@@ -109,8 +114,12 @@ public struct SubtaskRunner: Sendable {
             return redactor.redact(json: result) as? [String: Any] ?? result
         }
 
+        let initialStopRequests = stopRequestCount()
         while true {
             step += 1
+            if step > 1, stopRequestCount() != initialStopRequests {
+                return finish(.NEEDS_AGENT, "stopped: the user pressed Esc twice")
+            }
             let started = DispatchTime.now().uptimeNanoseconds
             func elapsed() -> Int { Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000) }
 

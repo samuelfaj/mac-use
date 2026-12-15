@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
 import Darwin
@@ -55,9 +56,71 @@ struct InputToolsError: Error, CustomStringConvertible {
     init(_ message: String) { description = message }
 }
 
+/// Character-to-key-code table for the active keyboard layout: key codes are positions.
+enum KeyboardLayout {
+    static func table(
+        extraState: UInt32 = 0,
+        translate: (_ keyCode: UInt16, _ modifierState: UInt32) -> String?
+    ) -> [String: InputKey] {
+        let layers: [(UInt32, CGEventFlags)] = [
+            (0, []),
+            (0x02, .maskShift),
+            (0x08, .maskAlternate),
+            (0x0A, [.maskShift, .maskAlternate]),
+        ]
+        var table: [String: InputKey] = [:]
+        for (layer, flags) in layers {
+            for keyCode in UInt16(0)...50 {
+                guard let produced = translate(keyCode, layer | extraState),
+                      produced.count == 1, table[produced] == nil else { continue }
+                table[produced] = InputKey(code: CGKeyCode(keyCode), flags: flags)
+            }
+        }
+        return table
+    }
+
+    static func current(command: Bool) -> [String: InputKey]? {
+        let read: () -> [String: InputKey]? = {
+            guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
+            return table(for: source, command: command)
+        }
+        return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+    }
+
+    static func layout(id: String, command: Bool) -> [String: InputKey]? {
+        let read: () -> [String: InputKey]? = {
+            guard let sources = TISCreateInputSourceList(
+                [kTISPropertyInputSourceID: id] as CFDictionary, true
+            )?.takeRetainedValue() as? [TISInputSource], let source = sources.first else { return nil }
+            return table(for: source, command: command)
+        }
+        return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+    }
+
+    private static func table(for source: TISInputSource, command: Bool) -> [String: InputKey]? {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+        return table(extraState: command ? 0x01 : 0) { keyCode, modifierState in
+            var deadKeyState: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            var length = 0
+            let status = UCKeyTranslate(
+                layout, keyCode, UInt16(kUCKeyActionDown), modifierState, UInt32(LMGetKbdType()),
+                0, &deadKeyState, chars.count, &length, &chars
+            )
+            guard status == noErr, deadKeyState == 0, length > 0 else { return nil }
+            return String(utf16CodeUnits: chars, count: length)
+        }
+    }
+}
+
 struct InputKey: Equatable {
     let code: CGKeyCode
     let flags: CGEventFlags
+
+    static var layoutTable: (Bool) -> [String: InputKey]? = { KeyboardLayout.current(command: $0) }
 
     static let codes: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7,
@@ -100,8 +163,16 @@ struct InputKey: Equatable {
                        "*": "8", "(": "9", ")": "0", "_": "-", "+": "=", "{": "[", "}": "]",
                        ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "|": "\\", "~": "`"]
         let key = normalized(name)
+        let modifierFlags = try self.modifiers(modifiers)
+        let character = name.count == 1 ? name : (key.count == 1 ? key : nil)
+        if let character {
+            let command = modifiers.contains { normalized($0) == "cmd" }
+            if let stroke = layoutTable(command)?[character] {
+                return InputKey(code: stroke.code, flags: modifierFlags.union(stroke.flags))
+            }
+        }
         guard let code = codes[shifted[key] ?? key] else { throw InputToolsError("unknown key: \(name)") }
-        var flags = try self.modifiers(modifiers)
+        var flags = modifierFlags
         if shifted[key] != nil || (name.count == 1 && name != name.lowercased()) { flags.insert(.maskShift) }
         return InputKey(code: code, flags: flags)
     }

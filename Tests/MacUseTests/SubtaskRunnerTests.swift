@@ -54,6 +54,16 @@ private final class SleepLog: @unchecked Sendable {
     var all: [UInt64] { lock.lock(); defer { lock.unlock() }; return values }
 }
 
+private final class StopRequestSequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Int]
+    init(_ values: [Int]) { self.values = values }
+    func next() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return values.count > 1 ? values.removeFirst() : values[0]
+    }
+}
+
 private func answer(
     _ request: [String: Any], _ operation: String, target: String? = nil, input: String? = nil,
     submit: String = "NONE", hotkey: String? = nil, verify: Double = 0.97, constraint: Double = 0.97
@@ -100,13 +110,14 @@ final class SubtaskRunnerTests: XCTestCase {
     }
 
     private func runner(
-        _ backend: any ComputerUseToolBackend, _ transport: FakeTransport, sleeps: SleepLog = SleepLog()
+        _ backend: any ComputerUseToolBackend, _ transport: FakeTransport, sleeps: SleepLog = SleepLog(),
+        stopRequestCount: @escaping @Sendable () -> Int = { 0 }
     ) -> SubtaskRunner {
         let lock = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-use-tests-\(UUID().uuidString)/computer-use.lock")
         return SubtaskRunner(
             backend: backend, transport: transport, queue: ComputerUseHostQueue(lockURL: lock),
-            sleep: { sleeps.add($0) })
+            sleep: { sleeps.add($0) }, stopRequestCount: stopRequestCount)
     }
 
     private func subtask(_ extra: [String: Any] = [:]) throws -> Subtask {
@@ -497,5 +508,23 @@ final class SubtaskRunnerTests: XCTestCase {
         let history = try XCTUnwrap(result["history"] as? [[String: Any]])
         XCTAssertEqual(history.first?["engine"] as? String, "typesafe/jev-1.14")
         XCTAssertEqual(history.first?["fallback_reason"] as? String, "liquid/d1.2-ultra HTTP 503")
+    }
+
+    func testRunnerStopsBeforeSecondStepWhenEscStopRequested() async throws {
+        // Esc twice is the user's stop gesture; the loop must not observe or act again.
+        let backend = FakeBackend(trees: [
+            observation(token: "t0", children: [button("ax_1", "Save")]),
+            observation(token: "t1", children: [button("ax_1", "Save")]),
+        ])
+        let transport = FakeTransport { request, index in
+            index == 0 ? answer(request, "CLICK", target: "ax_1") : answer(request, "DONE")
+        }
+        let count = StopRequestSequence([0, 1])
+        let result = await runner(backend, transport, stopRequestCount: { count.next() })
+            .run(target: target, subtask: try subtask(), dryRun: false)
+        XCTAssertEqual(result["status"] as? String, "NEEDS_AGENT")
+        XCTAssertEqual(result["reason"] as? String, "stopped: the user pressed Esc twice")
+        XCTAssertEqual(backend.mutations.count, 1)
+        XCTAssertEqual(transport.requests.count, 1)
     }
 }
