@@ -226,7 +226,7 @@ public struct JevDecision: Sendable {
               let marker = observation.range(of: "\nui_tree: "),
               let header = observation[..<marker.lowerBound].data(using: .utf8),
               let status = try? JSONSerialization.jsonObject(with: header) as? [String: Any],
-              status["user_activity"] as? String == "none",
+              Self.userAbsent(status),
               status["is_on_screen"] as? Bool == true,
               status["is_minimized"] as? Bool == false,
               (status["permissions"] as? [String: Bool])?["accessibility"] == true,
@@ -368,11 +368,16 @@ public struct JevDecision: Sendable {
         return proposal(browser ? "browser_act" : "click_element", target)
     }
 
+    /// "unknown" only means the input monitor started less than 2 s ago; the action itself still waits it out.
+    static func userAbsent(_ status: [String: Any]) -> Bool {
+        ["none", "unknown"].contains(status["user_activity"] as? String)
+    }
+
     public func localFallback(observation: String, allowedRisks: Set<RiskCategory> = []) throws -> [String: Any] {
         guard let marker = observation.range(of: "\nui_tree: "),
               let header = observation[..<marker.lowerBound].data(using: .utf8),
               let status = try? JSONSerialization.jsonObject(with: header) as? [String: Any],
-              status["user_activity"] as? String == "none",
+              Self.userAbsent(status),
               status["is_on_screen"] as? Bool == true,
               status["is_minimized"] as? Bool == false,
               (status["permissions"] as? [String: Bool])?["accessibility"] == true,

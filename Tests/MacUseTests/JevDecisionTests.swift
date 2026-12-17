@@ -267,6 +267,40 @@ final class JevDecisionTests: XCTestCase {
         XCTAssertFalse((parts.first?["text"] as? String ?? "").contains("DEFER_TO_LLM"))
     }
 
+    func testLocalFallbackAcceptsUnknownUserActivityAndRejectsHuman() throws {
+        let jev = JevDecision(transport: TestJev())
+        // "unknown" is the input monitor warming up and must still yield a fallback proposal.
+        let unknown = observation.replacingOccurrences(of: #""user_activity":"none""#, with: #""user_activity":"unknown""#)
+        let fallback = try jev.localFallback(observation: unknown, allowedRisks: [.send])
+        XCTAssertEqual((fallback["candidates"] as! [[String: String]]).first?["label"], "Send")
+        // Any other user activity such as a human must still reject the observation.
+        let human = observation.replacingOccurrences(of: #""user_activity":"none""#, with: #""user_activity":"human""#)
+        XCTAssertThrowsError(try jev.localFallback(observation: human)) { error in
+            guard case JevDecisionError.invalidObservation = error else {
+                return XCTFail("expected invalidObservation, got \(error)")
+            }
+        }
+    }
+
+    func testAdviseAcceptsUnknownUserActivityAndRejectsHuman() async throws {
+        // "unknown" is the input monitor warming up, so advise must reach the transport instead of rejecting.
+        let unknown = observation.replacingOccurrences(of: #""user_activity":"none""#, with: #""user_activity":"unknown""#)
+        let transport = TestJev()
+        let proposal = try await JevDecision(transport: transport).advise(
+            goal: "Click Send", observation: unknown, allowedRisks: [.send])
+        XCTAssertEqual(proposal.operation, "click_element")
+        // Human activity must still fail as an invalid observation before any model request.
+        let human = observation.replacingOccurrences(of: #""user_activity":"none""#, with: #""user_activity":"human""#)
+        let blocked = TestJev()
+        do {
+            _ = try await JevDecision(transport: blocked).advise(goal: "Click Send", observation: human)
+            XCTFail("Human activity must throw invalidObservation")
+        } catch JevDecisionError.invalidObservation {
+            let captured = await blocked.request()
+            XCTAssertNil(captured)
+        }
+    }
+
     func testMissingKeyWithHumanActivityDoesNotOfferLLMCandidates() async throws {
         let unsafe = observation.replacingOccurrences(of: "\"none\"", with: "\"human\"")
         XCTAssertThrowsError(try JevDecision(transport: TestJev()).localFallback(observation: unsafe))

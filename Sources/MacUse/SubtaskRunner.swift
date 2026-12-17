@@ -311,7 +311,8 @@ public struct SubtaskRunner: Sendable {
               let token = header["state_token"] as? String else {
             return .stop("unreadable observation")
         }
-        guard header["user_activity"] as? String == "none" else { return .stop("user took control") }
+        // "unknown" is the input monitor warming up; each action still waits it out before acting.
+        guard ["none", "unknown"].contains(header["user_activity"] as? String) else { return .stop("user took control") }
         guard (header["permissions"] as? [String: Any])?["accessibility"] as? Bool == true else {
             return .stop("accessibility permission missing")
         }

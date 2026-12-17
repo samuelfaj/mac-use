@@ -89,9 +89,10 @@ private func answer(
 final class SubtaskRunnerTests: XCTestCase {
     private let target = ComputerUseNativeHostTarget(pid: 42, windowID: 7)
 
-    private func observation(token: String, children: [[String: Any]], ocr: String? = nil) -> String {
+    private func observation(token: String, children: [[String: Any]], ocr: String? = nil,
+                             userActivity: String = "none") -> String {
         let header: [String: Any] = [
-            "state_token": token, "user_activity": "none", "is_minimized": false, "is_on_screen": true,
+            "state_token": token, "user_activity": userActivity, "is_minimized": false, "is_on_screen": true,
             "permissions": ["accessibility": true],
         ]
         let tree: [String: Any] = ["id": "ax_0", "role": "AXWindow", "title": "Form", "children": children]
@@ -326,6 +327,27 @@ final class SubtaskRunnerTests: XCTestCase {
         let stopped = await runner(FakeBackend(trees: [busy]), transport).run(target: target, subtask: try subtask(), dryRun: false)
         XCTAssertEqual(stopped["reason"] as? String, "user took control")
         XCTAssertTrue(transport.requests.count == 1)
+    }
+
+    func testUnknownUserActivityCompletesButHumanStops() async throws {
+        // "unknown" is the input monitor warming up, so the runner must keep observing and finish the subtask.
+        let unknownBackend = FakeBackend(trees: [
+            observation(token: "t0", children: [button("ax_1", "Save")], userActivity: "unknown"),
+        ])
+        let transport = FakeTransport { request, index in
+            index == 0 ? answer(request, "CLICK", target: "ax_1") : answer(request, "DONE")
+        }
+        let completed = await runner(unknownBackend, transport).run(target: target, subtask: try subtask(), dryRun: false)
+        XCTAssertEqual(completed["status"] as? String, "SUBTASK_COMPLETE")
+
+        // Human activity must still stop before any model request.
+        let humanBackend = FakeBackend(trees: [
+            observation(token: "t0", children: [button("ax_1", "Save")], userActivity: "human"),
+        ])
+        let humanTransport = FakeTransport { request, _ in answer(request, "CLICK", target: "ax_1") }
+        let stopped = await runner(humanBackend, humanTransport).run(target: target, subtask: try subtask(), dryRun: false)
+        XCTAssertEqual(stopped["reason"] as? String, "user took control")
+        XCTAssertTrue(humanTransport.requests.isEmpty)
     }
 
     func testLogLineIsRedactedJSONL() async throws {
