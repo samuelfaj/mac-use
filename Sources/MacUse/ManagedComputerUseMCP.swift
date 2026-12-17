@@ -245,7 +245,7 @@ public struct ManagedComputerUseMCP: Sendable {
         guard let (x, y) = pair else { return nil }
         if arguments["scope"] as? String == "desktop" { return CGPoint(x: x, y: y) }
         guard let pid, let windowID,
-              let window = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil)
+              let window = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil, pid: pid)
                 .first(where: { $0.target == ComputerUseNativeHostTarget(pid: pid, windowID: windowID) }) else { return nil }
         let scale = NSScreen.screens.first { $0.frame.intersects(window.bounds) }?.backingScaleFactor ?? 2
         return CGPoint(x: window.bounds.minX + x / scale, y: window.bounds.minY + y / scale)

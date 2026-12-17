@@ -178,6 +178,29 @@ final class NativeMCPTests: XCTestCase {
         XCTAssertFalse(ComputerUseNativeHostBackend.NativePlatform.attributeIsAbsent(.cannotComplete))
     }
 
+    func testBatchAttributeResultsKeepAbsentSeparateFromValue() {
+        // A batched CopyMultiple result encodes per-attribute AXErrors as AXValue;
+        // misreading them would make SwiftUI's unset attributes look unreadable.
+        var noValue = AXError.noValue
+        var unsupported = AXError.attributeUnsupported
+        var failed = AXError.cannotComplete
+        let absent = AXValueCreate(.axError, &noValue)!
+        let unsupportedValue = AXValueCreate(.axError, &unsupported)!
+        let failedValue = AXValueCreate(.axError, &failed)!
+        let results = ComputerUseNativeHostBackend.NativePlatform.batchResults(
+            ["AXTitle", "AXHelp", "AXValue", "AXChildren"],
+            [absent, unsupportedValue, failedValue, "7,777" as CFString]
+        )
+        guard let results else { return XCTFail("matching counts must produce a result") }
+        if case .absent = results["AXTitle"] {} else { XCTFail("noValue must be absent") }
+        if case .absent = results["AXHelp"] {} else { XCTFail("attributeUnsupported must be absent") }
+        if case .unreadable = results["AXValue"] {} else { XCTFail("other errors must be unreadable") }
+        if case .value(let raw) = results["AXChildren"], (raw as? String) == "7,777" {} else {
+            XCTFail("successful values must be kept")
+        }
+        XCTAssertNil(ComputerUseNativeHostBackend.NativePlatform.batchResults(["AXTitle"], []))
+    }
+
     private func testCapture() throws -> ComputerUseNativeCapture {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 100, pixelsHigh: 100,
@@ -826,6 +849,71 @@ final class NativeMCPTests: XCTestCase {
         XCTAssertEqual((tool["error"] as? [String: Any])?["code"] as? Int, -32602)
     }
 
+    func testObservationReportsUnknownWithoutBlockingHookAndMutationUsesBlockingHook() async throws {
+        // Observation only reads and must not block on the 2s quiet window; mutations still use the blocking guard.
+        let target = ComputerUseNativeHostTarget(pid: 42, windowID: 7)
+        let window = ComputerUseNativeWindow(target: target, bounds: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let capture = try testCapture()
+        let blocking = NativeInputTestState()
+        let observed = NativeInputTestState()
+        let actions = NativeInputTestState()
+        let backend = ComputerUseNativeHostBackend(hooks: .init(
+            listWindows: { _ in [window] },
+            userActivity: { _ in blocking.record("blocking", []); return .unknown },
+            observedUserActivity: { _ in observed.record("observed", []); return .unknown },
+            activityMonitorAvailable: { true },
+            accessibilityPermission: { true },
+            axTargetAvailable: { _ in true },
+            screenCapturePermission: { true },
+            capture: { _ in .success(capture) },
+            uiTree: { _ in "tree" },
+            settleWatcher: { _ in .immediate },
+            semanticActionByID: { _, id in actions.record("press:\(id)", []); return true }
+        ))
+        let tree = await backend.invoke(name: "get_ui_tree", arguments: ["target_pid": 42, "target_window_id": 7, "ocr": "never"])
+        let treeObservation = try observation(tree)
+        XCTAssertEqual(treeObservation["user_activity"] as? String, "unknown")
+        let screenshot = await backend.invoke(name: "screenshot", arguments: ["target_pid": 42, "target_window_id": 7])
+        XCTAssertEqual(try observation(screenshot)["user_activity"] as? String, "unknown")
+        XCTAssertTrue(blocking.actions.isEmpty)
+        XCTAssertEqual(observed.actions.count, 2)
+
+        let token = try XCTUnwrap(treeObservation["state_token"] as? String)
+        let click = await backend.invoke(name: "click_element", arguments: [
+            "target_pid": 42, "target_window_id": 7, "expected_state_token": token, "element_id": "ax_3",
+        ])
+        XCTAssertFalse(click.isError, click.content[0].text ?? "")
+        XCTAssertFalse(blocking.actions.isEmpty)
+        XCTAssertEqual(actions.actions.map(\.0), ["press:ax_3"])
+    }
+
+    func testUnknownUserActivityIsNotTreatedAsHumanByMutationGuard() async throws {
+        // Unknown means the input monitor is still warming up; only observed human activity may block a mutation.
+        let target = ComputerUseNativeHostTarget(pid: 42, windowID: 7)
+        let window = ComputerUseNativeWindow(target: target, bounds: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let pressed = NativeInputTestState()
+        let backend = ComputerUseNativeHostBackend(hooks: .init(
+            listWindows: { _ in [window] },
+            userActivity: { _ in .unknown },
+            observedUserActivity: { _ in .unknown },
+            activityMonitorAvailable: { true },
+            accessibilityPermission: { true },
+            axTargetAvailable: { _ in true },
+            screenCapturePermission: { true },
+            capture: { _ in .unavailable("offline") },
+            uiTree: { _ in "tree" },
+            settleWatcher: { _ in .immediate },
+            semanticActionByID: { _, id in pressed.record("press:\(id)", []); return true }
+        ))
+        let observed = await backend.invoke(name: "get_ui_tree", arguments: ["target_pid": 42, "target_window_id": 7, "ocr": "never"])
+        let token = try XCTUnwrap(try observation(observed)["state_token"] as? String)
+        let click = await backend.invoke(name: "click_element", arguments: [
+            "target_pid": 42, "target_window_id": 7, "expected_state_token": token, "element_id": "ax_3",
+        ])
+        XCTAssertFalse(click.isError, click.content[0].text ?? "")
+        XCTAssertEqual(pressed.actions.map(\.0), ["press:ax_3"])
+    }
+
     func testNativeMutationFailsClosedForWrongWindowHumanActivityAndMissingToken() async {
         let target = ComputerUseNativeHostTarget(pid: 42, windowID: 7)
         let window = ComputerUseNativeWindow(target: target, bounds: CGRect(x: 0, y: 0, width: 100, height: 100))
@@ -1000,6 +1088,60 @@ final class NativeMCPTests: XCTestCase {
         guard case .success(let zoom) = ComputerUseNativeHostBackend.encodePreparedCapture(image: frame, region: CGRect(x: 0, y: 0, width: 300, height: 300), maxDimension: 200) else { return XCTFail() }
         XCTAssertNil(zoom.outputPixelSize)
         XCTAssertLessThan(bounded.data.count, native.data.count + 1)
+    }
+
+    private func screenshotImagePart(from frame: CGImage) async throws -> ComputerUseContentPart {
+        let target = ComputerUseNativeHostTarget(pid: 42, windowID: 7)
+        let window = ComputerUseNativeWindow(target: target, bounds: CGRect(x: 0, y: 0, width: 100, height: 100))
+        guard case .success(let capture) = ComputerUseNativeHostBackend.encodePreparedCapture(image: frame, region: nil, maxDimension: 200) else {
+            XCTFail()
+            throw CancellationError()
+        }
+        let backend = ComputerUseNativeHostBackend(hooks: .init(
+            listWindows: { _ in [window] },
+            userActivity: { _ in .none },
+            activityMonitorAvailable: { true },
+            accessibilityPermission: { true },
+            axTargetAvailable: { _ in true },
+            screenCapturePermission: { true },
+            capture: { _ in .success(capture) },
+            uiTree: { _ in "tree" }
+        ))
+        let result = await backend.invoke(name: "screenshot", arguments: ["target_pid": 42, "target_window_id": 7])
+        let part = try XCTUnwrap(result.content.last)
+        XCTAssertEqual(part.type, "image")
+        return part
+    }
+
+    func testScreenshotContentUsesJPEGForPhotoLikeImage() async throws {
+        // Photo-like content is smaller as JPEG; payload size drives token cost.
+        let context = try XCTUnwrap(CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        var state: UInt32 = 0x1234_5678
+        for index in stride(from: 0, to: 400 * 300 * 4, by: 4) {
+            state = state &* 1_664_525 &+ 1_013_904_223
+            pixels[index] = UInt8(truncatingIfNeeded: state >> 24)
+            pixels[index + 1] = UInt8(truncatingIfNeeded: state >> 16)
+            pixels[index + 2] = UInt8(truncatingIfNeeded: state >> 8)
+            pixels[index + 3] = 255
+        }
+        let part = try await screenshotImagePart(from: try XCTUnwrap(context.makeImage()))
+        XCTAssertEqual(part.mimeType, "image/jpeg")
+        let bytes = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(part.data)))
+        XCTAssertEqual(Array(bytes.prefix(2)), [0xFF, 0xD8])
+    }
+
+    func testScreenshotContentUsesPNGForFlatImage() async throws {
+        // Text and flat windows compress smaller as PNG; payload size drives token cost.
+        let context = try XCTUnwrap(CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        let part = try await screenshotImagePart(from: try XCTUnwrap(context.makeImage()))
+        XCTAssertEqual(part.mimeType, "image/png")
+        let bytes = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(part.data)))
+        XCTAssertEqual(Array(bytes.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
     }
 
     func testPixelFallbacksAreBoundsCheckedAndAXMissDispatchesOneClick() async throws {
@@ -1232,6 +1374,17 @@ final class NativeMCPTests: XCTestCase {
             },
             equal: ==)
         XCTAssertEqual(primary, ["window"])
+    }
+
+    func testListWindowsPIDFilterMatchesPostFilter() throws {
+        try XCTSkipUnless(ComputerUseNativeHostBackend.NativePlatform.accessibilityPermission(),
+                          "requires Accessibility permission")
+        let pid = try XCTUnwrap(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        // PID scoping must return exactly the full list filtered to that PID.
+        let scoped = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil, pid: pid)
+        let full = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil)
+            .filter { $0.target.pid == pid }
+        XCTAssertEqual(scoped, full)
     }
 
     func testLockIsSharedWithRemoteCodeToPreventCrossServerInputRaces() {

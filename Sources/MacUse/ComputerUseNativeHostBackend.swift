@@ -4,6 +4,7 @@ import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 import ScreenCaptureKit
 
 /// Exact host identity. A PID without a window ID is deliberately not enough
@@ -398,6 +399,7 @@ public enum ComputerUseNativeUserActivity: String, Sendable, Equatable {
     case none
     case human
     case synthetic
+    case unknown
 }
 
 public struct ComputerUseNativeActivityEvent: Sendable, Equatable {
@@ -590,6 +592,8 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
     public struct Hooks: @unchecked Sendable {
         public var listWindows: @Sendable (String?) -> [ComputerUseNativeWindow]
         public var userActivity: @Sendable (ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity
+        /// Observation-only read: does not wait for the 2s quiet window.
+        public var observedUserActivity: @Sendable (ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity
         public var activityMonitorAvailable: @Sendable () -> Bool
         public var accessibilityPermission: @Sendable () -> Bool
         public var axTargetAvailable: @Sendable (ComputerUseNativeHostTarget) -> Bool
@@ -656,6 +660,9 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             },
             userActivity: @escaping @Sendable (ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity = {
                 NativePlatform.userActivity(target: $0)
+            },
+            observedUserActivity: @escaping @Sendable (ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity = {
+                NativePlatform.observedUserActivity(target: $0)
             },
             activityMonitorAvailable: @escaping @Sendable () -> Bool = {
                 NativePlatform.activityMonitoringAvailable()
@@ -740,6 +747,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             self.hostLauncherPath = hostLauncherPath
             self.listWindows = listWindows
             self.userActivity = userActivity
+            self.observedUserActivity = observedUserActivity
             self.activityMonitorAvailable = activityMonitorAvailable
             self.accessibilityPermission = accessibilityPermission
             self.axTargetAvailable = axTargetAvailable
@@ -828,7 +836,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
 
     private let hooks: Hooks
 
-    // A native screenshot is retained as decoded pixels, PNG bytes, base64,
+    // A native screenshot is retained as decoded pixels, encoded bytes, base64,
     // and then once more in the MCP JSON envelope. Rejecting before base64
     // keeps the wire shape unchanged while bounding the peak allocation.
     static let maximumCapturePixelDimension = 8_192
@@ -837,9 +845,9 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
     static let maximumCaptureBase64Characters =
         ((maximumCaptureEncodedBytes + 2) / 3) * 4
 
-    // PNG-inflate metrics for zoom/screenshot tests. Incremented only when
-    // `NSBitmapImageRep(data:)` expands encoded PNG into pixels — not when a
-    // live `CGImage` is cropped or wrapped for encode.
+    // Encoded-image inflate metrics for zoom/screenshot tests. Incremented only
+    // when `NSBitmapImageRep(data:)` expands encoded bytes into pixels — not when
+    // a live `CGImage` is cropped or wrapped for encode.
     private static let pngInflateLock = NSLock()
     private static var pngPixelInflateCountStorage = 0
     private static var lastPNGInflatePixelCountStorage = 0
@@ -1074,7 +1082,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         var capabilities = ["observe", "targeted"]
         if renderable { capabilities.append("window_capture") }
         if semanticAXAvailable { capabilities.append("semantic_ax") }
-        let activity = hooks.userActivity(window.target)
+        let activity = hooks.observedUserActivity(window.target)
         let observedContent: String
         var effectivePixelScope = pixelScope
         if kind == .pixel, !renderable {
@@ -2039,7 +2047,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
               region.maxX <= CGFloat(fullImageSize[0]),
               region.maxY <= CGFloat(fullImageSize[1]),
               let data = decodedCaptureData(capture),
-              let encodedSize = pngHeaderPixelSize(data),
+              let encodedSize = encodedPixelSize(data),
               encodedSize == [Int(region.width), Int(region.height)] else {
             return false
         }
@@ -2085,7 +2093,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                   width: region.width,
                   height: region.height
               )),
-              case .success(let encoded) = encodePNGCapture(
+              case .success(let encoded) = encodeCapture(
                 cropped,
                 sourcePixelSize: sourcePixelSize
               ) else {
@@ -2141,24 +2149,54 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         } else {
             output = scaled(image, limit: maxDimension) ?? image
         }
-        return encodePNGCapture(output, sourcePixelSize: sourcePixelSize, scaledDown: region == nil && output !== image)
+        return encodeCapture(output, sourcePixelSize: sourcePixelSize, scaledDown: region == nil && output !== image)
     }
 
-    private static func encodePNGCapture(
+    static let screenshotJPEGQuality = 0.8
+
+    static func encodeJPEGData(_ image: CGImage) -> Data? {
+        let buffer = CFDataCreateMutable(nil, 0)
+        guard let buffer,
+              let destination = CGImageDestinationCreateWithData(buffer, "public.jpeg" as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(
+            destination,
+            image,
+            [kCGImageDestinationLossyCompressionQuality: screenshotJPEGQuality] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return buffer as Data
+    }
+
+    /// Smaller of JPEG 0.8 and PNG: photos shrink as JPEG, flat/text windows as PNG.
+    static func encodeSmallest(_ image: CGImage) -> (data: Data, mimeType: String)? {
+        let jpeg = encodeJPEGData(image).map { (data: $0, mimeType: "image/jpeg") }
+        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]).map {
+            (data: $0, mimeType: "image/png")
+        }
+        switch (jpeg, png) {
+        case let (jpeg?, png?): return jpeg.data.count <= png.data.count ? jpeg : png
+        case let (jpeg?, nil): return jpeg
+        case let (nil, png?): return png
+        case (nil, nil): return nil
+        }
+    }
+
+    private static func encodeCapture(
         _ image: CGImage,
         sourcePixelSize: [Int],
         scaledDown: Bool = false
     ) -> ComputerUseNativeCaptureResult {
-        guard let data = NSBitmapImageRep(cgImage: image)
-            .representation(using: .png, properties: [:]) else {
-            return .unavailable("png_encoding_failed")
+        guard let encoded = encodeSmallest(image) else {
+            return .unavailable("image_encoding_failed")
         }
-        guard data.count <= maximumCaptureEncodedBytes else {
+        guard encoded.data.count <= maximumCaptureEncodedBytes else {
             return .unavailable("capture_too_large")
         }
         return .success(ComputerUseNativeCapture(
-            data: data.base64EncodedString(),
-            mimeType: "image/png",
+            data: encoded.data.base64EncodedString(),
+            mimeType: encoded.mimeType,
             sourcePixelSize: sourcePixelSize,
             outputPixelSize: scaledDown ? [image.width, image.height] : nil
         ))
@@ -2172,7 +2210,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             return size
         }
         guard let data = decodedCaptureData(capture) else { return nil }
-        return pngHeaderPixelSize(data)
+        return encodedPixelSize(data)
     }
 
     private static func captureDataExceedsBudget(_ capture: ComputerUseNativeCapture) -> Bool {
@@ -2207,23 +2245,36 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         return (width, height)
     }
 
-    private static func pngHeaderPixelSize(_ data: Data) -> [Int]? {
-        guard let dimensions = pngIHDRDimensions(data),
+    private static func encodedPixelSize(_ data: Data) -> [Int]? {
+        guard let dimensions = encodedImageDimensions(data),
               dimensions.width > 0,
               dimensions.height > 0 else {
             return nil
         }
-        return [Int(dimensions.width), Int(dimensions.height)]
+        return [dimensions.width, dimensions.height]
+    }
+
+    private static func encodedImageDimensions(_ data: Data) -> (width: Int, height: Int)? {
+        if let png = pngIHDRDimensions(data) {
+            return (Int(png.width), Int(png.height))
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary?,
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
+            return nil
+        }
+        return (width, height)
     }
 
     private static func encodedImageDimensionsExceedBudget(_ data: Data) -> Bool {
-        guard let dimensions = pngIHDRDimensions(data) else {
+        guard let dimensions = encodedImageDimensions(data) else {
             return false
         }
         guard dimensions.width > 0, dimensions.height > 0 else { return true }
-        return dimensions.width > UInt32(maximumCapturePixelDimension)
-            || dimensions.height > UInt32(maximumCapturePixelDimension)
-            || UInt64(dimensions.height) > UInt64(maximumCapturePixelCount) / UInt64(dimensions.width)
+        return dimensions.width > maximumCapturePixelDimension
+            || dimensions.height > maximumCapturePixelDimension
+            || dimensions.height > maximumCapturePixelCount / dimensions.width
     }
 
     private static func cursorPosition() -> String {
@@ -2292,7 +2343,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             return unsafeBitCast(symbol, to: QuartzWindowImageFunction.self)
         }()
 
-        public static func listWindows(bundleID: String?) -> [ComputerUseNativeWindow] {
+        public static func listWindows(bundleID: String?, pid: Int32? = nil) -> [ComputerUseNativeWindow] {
             let infos = CGWindowListCopyWindowInfo(
                 [.optionAll, .excludeDesktopElements],
                 kCGNullWindowID
@@ -2308,13 +2359,15 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 return axFrames[pid]!.contains { framesEqual($0, bounds) }
             }
             return infos.compactMap { info in
-                guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                guard let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                       let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                      pid > 0,
+                      ownerPid > 0,
                       number > 0 else {
                     return nil
                 }
-                let app = NSRunningApplication(processIdentifier: pid)
+                // Skip other apps before any AX call; a busy app elsewhere must not slow this lookup.
+                if let pid, ownerPid != pid { return nil }
+                let app = NSRunningApplication(processIdentifier: ownerPid)
                 if let bundleID, app?.bundleIdentifier != bundleID { return nil }
                 let bounds = (info[kCGWindowBounds as String] as? NSDictionary)
                     .flatMap { CGRect(dictionaryRepresentation: $0) } ?? .zero
@@ -2322,9 +2375,9 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 // Off-screen untitled Quartz surfaces without an AX window (e.g. SwiftUI menu-bar
                 // helpers) are not minimized windows; listing them as such misleads agents.
                 if !isOnScreen, (info[kCGWindowName as String] as? String ?? "").isEmpty,
-                   !hasAXWindow(pid: pid, bounds: bounds) { return nil }
+                   !hasAXWindow(pid: ownerPid, bounds: bounds) { return nil }
                 return ComputerUseNativeWindow(
-                    target: .init(pid: pid, windowID: number),
+                    target: .init(pid: ownerPid, windowID: number),
                     title: info[kCGWindowName as String] as? String ?? "",
                     bundleIdentifier: app?.bundleIdentifier,
                     isOnScreen: isOnScreen,
@@ -2441,12 +2494,23 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             }
 
             func start() -> Bool {
+                startTapIfNeeded()
+                return isReadyForMutation
+            }
+
+            /// Starts the tap if needed without waiting out the 2s quiet window; reports whether it elapsed.
+            func startWithoutWaiting() -> Bool {
+                startTapIfNeeded()
+                return isSettled
+            }
+
+            private func startTapIfNeeded() {
                 lock.lock()
                 if started {
                     let readiness = self.readiness
                     lock.unlock()
                     readiness?.wait()
-                    return isReadyForMutation
+                    return
                 }
                 started = true
                 let ready = DispatchGroup()
@@ -2459,16 +2523,24 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 thread.start()
                 lock.unlock()
                 ready.wait()
-                return isReadyForMutation
+            }
+
+            private var armedAt: UInt64? {
+                lock.lock()
+                defer { lock.unlock() }
+                return available ? armedAtNanoseconds : nil
+            }
+
+            private var isSettled: Bool {
+                guard let armed = armedAt else { return false }
+                let now = DispatchTime.now().uptimeNanoseconds
+                return now >= armed && now - armed >= 2_000_000_000
             }
 
             /// The tap must observe 2s of input before it can vouch for no recent human
             /// activity; wait out the remainder (outside the lock) instead of failing.
             private var isReadyForMutation: Bool {
-                lock.lock()
-                let armed = available ? armedAtNanoseconds : nil
-                lock.unlock()
-                guard let armed else { return false }
+                guard let armed = armedAt else { return false }
                 let now = DispatchTime.now().uptimeNanoseconds
                 let elapsed = now >= armed ? now - armed : 0
                 if elapsed < 2_000_000_000 { usleep(useconds_t((2_000_000_000 - elapsed) / 1_000)) }
@@ -2596,12 +2668,21 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             return activityMonitor.activity(for: target)
         }
 
+        public static func observedUserActivity(target: ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity {
+            guard activityTap.startWithoutWaiting() else { return .unknown }
+            return activityMonitor.activity(for: target)
+        }
+
+        public static func warmUpActivityMonitor() {
+            _ = activityTap.startWithoutWaiting()
+        }
+
         public static func activityMonitoringAvailable() -> Bool {
             activityTap.start()
         }
 
         public static func stopRequestCount() -> Int {
-            _ = activityTap.start()
+            _ = activityTap.startWithoutWaiting()
             return activityMonitor.stopRequestCount()
         }
 
@@ -3040,14 +3121,17 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 role: role,
                 label: label,
                 attributesOf: { element in
+                    let attributes = NodeAttributes(element, names: [
+                        kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute
+                    ])
                     func readString(_ key: String) -> (value: String?, readable: Bool) {
-                        var value: CFTypeRef?
-                        let status = AXUIElementCopyAttributeValue(element, key as CFString, &value)
-                        if attributeIsAbsent(status) { return (nil, true) }
-                        guard status == .success else { return (nil, false) }
-                        guard let value else { return (nil, true) }
-                        guard let string = value as? String else { return (nil, false) }
-                        return (string, true)
+                        switch attributes.lookup(key) {
+                        case .absent: return (nil, true)
+                        case .unreadable: return (nil, false)
+                        case .value(let raw):
+                            guard let string = raw as? String else { return (nil, false) }
+                            return (string, true)
+                        }
                     }
                     let role = readString(kAXRoleAttribute)
                     let title = readString(kAXTitleAttribute)
@@ -3483,7 +3567,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             guard ["left_click", "right_click", "mouse_move", "scroll"].contains(name),
                   coordinate.count == (name == "scroll" ? 4 : 2),
                   coordinate.allSatisfy(\.isFinite),
-                  let window = listWindows(bundleID: nil).first(where: { $0.target == target }),
+                  let window = listWindows(bundleID: nil, pid: target.pid).first(where: { $0.target == target }),
                   window.isOnScreen, !window.isMinimized,
                   let x = coordinate.first, let y = coordinate.dropFirst().first,
                   window.bounds.contains(CGPoint(x: x, y: y)),
@@ -3533,6 +3617,93 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             return value
         }
 
+        enum AttributeRead {
+            case value(CFTypeRef)
+            case absent
+            case unreadable
+        }
+
+        static func batchError(_ raw: CFTypeRef) -> AXError? {
+            guard CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            let value = Unmanaged<AXValue>.fromOpaque(Unmanaged.passUnretained(raw).toOpaque()).takeUnretainedValue()
+            guard AXValueGetType(value) == .axError else { return nil }
+            var error = AXError.success
+            guard AXValueGetValue(value, .axError, &error) else { return nil }
+            return error
+        }
+
+        static func batchResults(_ names: [String], _ values: [CFTypeRef]) -> [String: AttributeRead]? {
+            guard values.count == names.count else { return nil }
+            var result: [String: AttributeRead] = [:]
+            for (name, raw) in zip(names, values) {
+                if let error = batchError(raw) {
+                    result[name] = attributeIsAbsent(error) ? .absent : .unreadable
+                } else {
+                    result[name] = .value(raw)
+                }
+            }
+            return result
+        }
+
+        static func batchAttributes(_ names: [String], of element: AXUIElement) -> [String: AttributeRead]? {
+            var raw: CFArray?
+            let status = AXUIElementCopyMultipleAttributeValues(
+                element, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &raw
+            )
+            guard status == .success, let array = raw else { return nil }
+            let count = CFArrayGetCount(array)
+            guard count == names.count else { return nil }
+            var values: [CFTypeRef] = []
+            values.reserveCapacity(count)
+            for index in 0..<count {
+                guard let pointer = CFArrayGetValueAtIndex(array, index) else { return nil }
+                values.append(Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue())
+            }
+            return batchResults(names, values)
+        }
+
+        /// Attributes read through one AX round trip, falling back to per-attribute
+        /// reads when the batch call itself fails.
+        struct NodeAttributes {
+            private let element: AXUIElement
+            private let batch: [String: AttributeRead]?
+
+            init(_ element: AXUIElement, names: [String]) {
+                self.element = element
+                self.batch = NativePlatform.batchAttributes(names, of: element)
+            }
+
+            func lookup(_ name: String) -> AttributeRead {
+                if let batch {
+                    return batch[name] ?? .absent
+                }
+                var value: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+                if NativePlatform.attributeIsAbsent(status) { return .absent }
+                guard status == .success else { return .unreadable }
+                guard let value else { return .absent }
+                return .value(value)
+            }
+
+            func raw(_ name: String) -> CFTypeRef? {
+                guard case .value(let value) = lookup(name) else { return nil }
+                return value
+            }
+
+            func string(_ name: String) -> String? {
+                raw(name) as? String
+            }
+
+            var identity: NativeSnapshotStore.Identity? {
+                guard let role = string(kAXRoleAttribute) else { return nil }
+                func text(_ name: String) -> String? {
+                    string(name).flatMap { $0.isEmpty ? nil : $0 }
+                }
+                return .init(role: role, title: text(kAXTitleAttribute), description: text(kAXDescriptionAttribute),
+                             identifier: text(kAXIdentifierAttribute))
+            }
+        }
+
         private static func elementAttribute(_ key: CFString, from element: AXUIElement) -> AXUIElement? {
             guard let value = attribute(key, from: element) else { return nil }
             return axElement(from: value)
@@ -3571,7 +3742,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         }
 
         static func exactAXWindow(target: ComputerUseNativeHostTarget) -> AXUIElement? {
-            let quartzWindows = listWindows(bundleID: nil)
+            let quartzWindows = listWindows(bundleID: nil, pid: target.pid)
             guard let targetQuartzWindow = quartzWindows.first(where: { $0.target == target }) else {
                 return nil
             }
@@ -3634,7 +3805,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         }
 
         private static func targetBounds(_ target: ComputerUseNativeHostTarget) -> CGRect? {
-            listWindows(bundleID: nil).first { $0.target == target }?.bounds
+            listWindows(bundleID: nil, pid: target.pid).first { $0.target == target }?.bounds
         }
 
         private static func matches(_ element: AXUIElement, bounds: CGRect) -> Bool {
@@ -3671,13 +3842,17 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
 
         /// The attributes a caller recognizes a control by. Values and layout are left out:
         /// they change while the control stays the same control.
+        private static let identityAttributeNames = [
+            kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute
+        ]
+
+        private static let nodeAttributeNames = [
+            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+            kAXIdentifierAttribute, kAXValueAttribute, kAXChildrenAttribute
+        ]
+
         static func identity(of element: AXUIElement) -> NativeSnapshotStore.Identity? {
-            guard let role = attribute(kAXRoleAttribute as CFString, from: element) as? String else { return nil }
-            func text(_ name: String) -> String? {
-                (attribute(name as CFString, from: element) as? String).flatMap { $0.isEmpty ? nil : $0 }
-            }
-            return .init(role: role, title: text(kAXTitleAttribute), description: text(kAXDescriptionAttribute),
-                         identifier: text(kAXIdentifierAttribute))
+            NodeAttributes(element, names: identityAttributeNames).identity
         }
 
         private static func serialize(
@@ -3691,23 +3866,22 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             var result: [String: Any] = ["id": "ax_\(budget.nodes)"]
             budget.nodes += 1
             budget.elements.append(element)
-            budget.identities.append(identity(of: element) ?? .init())
-            if let role = attribute(kAXRoleAttribute as CFString, from: element) as? String { result["role"] = role }
-            if let subrole = attribute(kAXSubroleAttribute as CFString, from: element) as? String {
+            let attributes = NodeAttributes(element, names: nodeAttributeNames)
+            budget.identities.append(attributes.identity ?? .init())
+            if let role = attributes.string(kAXRoleAttribute) { result["role"] = role }
+            if let subrole = attributes.string(kAXSubroleAttribute) {
                 result["subrole"] = subrole
             }
-            if let title = attribute(kAXTitleAttribute as CFString, from: element) as? String, !title.isEmpty {
+            if let title = attributes.string(kAXTitleAttribute), !title.isEmpty {
                 result["title"] = title
             }
-            if let description = attribute(kAXDescriptionAttribute as CFString, from: element) as? String,
-               !description.isEmpty {
+            if let description = attributes.string(kAXDescriptionAttribute), !description.isEmpty {
                 result["description"] = description
             }
-            if let identifier = attribute(kAXIdentifierAttribute as CFString, from: element) as? String,
-               !identifier.isEmpty {
+            if let identifier = attributes.string(kAXIdentifierAttribute), !identifier.isEmpty {
                 result["identifier"] = identifier
             }
-            if let raw = attribute(kAXValueAttribute as CFString, from: element) {
+            if let raw = attributes.raw(kAXValueAttribute) {
                 if let value = raw as? String, !value.isEmpty {
                     result["value"] = String(value.prefix(200))
                 } else if let number = raw as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID() {
@@ -3716,8 +3890,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             }
             let actions = actionNames(of: element)
             if !actions.isEmpty { result["actions"] = actions }
-            if let children = attribute(kAXChildrenAttribute as CFString, from: element)
-                    .flatMap(axElements(from:)),
+            if let children = attributes.raw(kAXChildrenAttribute).flatMap(axElements(from:)),
                !children.isEmpty {
                 result["children"] = children.map { serialize(element: $0, depth: depth + 1, budget: &budget) }
             }

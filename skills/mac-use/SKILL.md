@@ -19,7 +19,7 @@ Complete the requested task and leave no unrequested resources or changes behind
 Do the work without disturbing the user whenever a route for it exists, and do not stop when none does.
 
 1. Start with the routes that never take focus or move the pointer: a background Chrome tab through the browser tools, Accessibility actions (`click_element`, `set_value`, `menu_shortcut`), and background delivery. For anything on the web, open your own background tab instead of acting on the Chrome window the user is looking at.
-2. `human_activity` means the user is on the target: they typed in that app or moved the pointer over that window in the last two seconds, or they selected your tab. First look for a route around them, such as another background tab or a short wait and one retry.
+2. `human_activity` means the user is on the target: they typed in that app or moved the pointer over that window in the last two seconds, or they selected your tab. First look for a route around them, such as another background tab or a short wait and one retry. A read reports `user_activity: "unknown"` during the first 2 s after mac-use starts; actions still wait until the input monitor can vouch for those 2 s.
 3. If no quiet route can do the work, escalate instead of stopping. Retry the refused call with `allow_while_user_active: true`, and use `delivery_mode: "foreground"`, `bring_to_front` or `restore_window` when the app ignores background input. Do the minimum, then tell the user what you interrupted.
 4. Never escalate when the user said they do not want to be interrupted, in this conversation or in their standing instructions. Stop and report what is still pending.
 

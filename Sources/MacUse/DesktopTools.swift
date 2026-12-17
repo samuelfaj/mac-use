@@ -254,7 +254,7 @@ public final class DesktopToolsBackend: ComputerUseToolBackend, @unchecked Senda
     }
 
     private static func refuseHumanActivity(pid: Int32, windowID: UInt32? = nil) throws {
-        var targets = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil).filter { $0.target.pid == pid }.map(\.target)
+        var targets = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil, pid: pid).map(\.target)
         if let windowID { targets = [.init(pid: pid, windowID: windowID)] }
         if targets.isEmpty { targets = [.init(pid: pid, windowID: 0)] }
         for target in targets where ComputerUseNativeHostBackend.NativePlatform.userActivity(target: target) == .human {
@@ -282,7 +282,7 @@ public final class DesktopToolsBackend: ComputerUseToolBackend, @unchecked Senda
         else { app = try await workspace.open(urls, withApplicationAt: url, configuration: configuration) }
         if workspace.frontmostApplication?.processIdentifier == app.processIdentifier, let previous, previous.processIdentifier != app.processIdentifier { _ = previous.activate(options: []) }
         var object = Self.appObject(app)
-        object["windows"] = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil).filter { $0.target.pid == app.processIdentifier }.map { ["window_id": $0.target.windowID, "title": $0.title, "bounds": Self.rect($0.bounds)] as [String: Any] }
+        object["windows"] = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil, pid: app.processIdentifier).map { ["window_id": $0.target.windowID, "title": $0.title, "bounds": Self.rect($0.bounds)] as [String: Any] }
         return Self.result(object)
     }
 
@@ -384,9 +384,9 @@ public final class DesktopToolsBackend: ComputerUseToolBackend, @unchecked Senda
             configuration.height = max(1, Int(Double(configuration.height) * ratio))
         }
         let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: configuration)
-        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw Failure(message: "PNG encoding failed") }
+        guard let encoded = ComputerUseNativeHostBackend.encodeSmallest(image) else { throw Failure(message: "Image encoding failed") }
         var result = Self.result(["width": image.width, "height": image.height, "display_id": display.displayID])
-        result.content.append(.image(data: data.base64EncodedString(), mimeType: "image/png"))
+        result.content.append(.image(data: encoded.data.base64EncodedString(), mimeType: encoded.mimeType))
         return result
     }
 }

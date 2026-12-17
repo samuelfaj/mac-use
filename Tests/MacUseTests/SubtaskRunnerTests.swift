@@ -383,9 +383,10 @@ final class SubtaskRunnerTests: XCTestCase {
         let window = ComputerUseNativeWindow(target: target, bounds: CGRect(x: 0, y: 0, width: 100, height: 100))
         let tree = #"{"id":"ax_0","role":"AXWindow","title":"Form","children":[{"id":"ax_1","role":"AXButton","title":"Save"}]}"#
         let real = ComputerUseNativeHostBackend(hooks: .init(
-            listWindows: { _ in [window] }, userActivity: { _ in .none }, activityMonitorAvailable: { true },
-            accessibilityPermission: { true }, axTargetAvailable: { _ in true }, screenCapturePermission: { true },
-            capture: { _ in .unavailable("offline") }, uiTree: { _ in tree }, settleWatcher: { _ in .immediate }))
+            listWindows: { _ in [window] }, userActivity: { _ in .none }, observedUserActivity: { _ in .none },
+            activityMonitorAvailable: { true }, accessibilityPermission: { true }, axTargetAvailable: { _ in true },
+            screenCapturePermission: { true }, capture: { _ in .unavailable("offline") }, uiTree: { _ in tree },
+            settleWatcher: { _ in .immediate }))
         let result = await runner(real, FakeTransport { request, _ in answer(request, "DONE") })
             .run(target: target, subtask: try subtask(), dryRun: false)
         XCTAssertEqual(result["status"] as? String, "SUBTASK_COMPLETE", "\(result["reason"] ?? "")")

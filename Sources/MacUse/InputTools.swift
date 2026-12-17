@@ -812,7 +812,7 @@ private enum InputProduction {
     }
 
     static func snapshot(target: InputTarget) -> InputSnapshot {
-        let window = InputNative.listWindows(bundleID: nil).first { $0.target == target }
+        let window = InputNative.listWindows(bundleID: nil, pid: target.pid).first { $0.target == target }
         guard let window else { return InputSnapshot(windowExists: false, title: nil, nodes: nil, focused: nil) }
         guard let root = InputNative.exactAXWindow(target: target) else { return InputSnapshot(windowExists: true, title: window.title, nodes: nil, focused: nil) }
         var nodes: [InputNode] = []

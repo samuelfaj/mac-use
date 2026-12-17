@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CoreGraphics
 import CoreFoundation
@@ -255,6 +256,12 @@ private actor SessionState {
         defer { pending -= 1 }
         try await snapshot(target, dir: turn, phase: "after", isError: result.isError)
     }
+    private func pngCaptureData(_ image: ComputerUseNativeCapture) -> Data? {
+        guard let data = Data(base64Encoded: image.data) else { return nil }
+        if image.mimeType == "image/png" { return data }
+        guard image.mimeType == "image/jpeg" else { return nil }
+        return NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
+    }
     private func snapshot(_ target: ComputerUseNativeHostTarget?, dir: URL, phase: String, isError: Bool? = nil) async throws {
         var evidence: [String: Any] = [:]
         let file = dir.appendingPathComponent("evidence.json")
@@ -263,7 +270,7 @@ private actor SessionState {
             evidence["target_pid"] = target.pid; evidence["window_id"] = target.windowID
             switch await capture(target) {
             case .success(let image), .quartzFallback(let image):
-                if image.mimeType == "image/png", let data = Data(base64Encoded: image.data) {
+                if let data = pngCaptureData(image) {
                     try data.write(to: dir.appendingPathComponent("\(phase).png"), options: .atomic); evidence[phase] = "captured"
                 } else { evidence[phase] = "skipped: invalid PNG capture" }
             case .unavailable(let reason): evidence[phase] = "skipped: \(reason)"

@@ -37,6 +37,18 @@ public struct TypeSafeJevTransport: JevTransport {
         route(environment: environment) != nil
     }
 
+    /// Opens the decision endpoint connection at launch with the same session; ignored without OPENROUTER_API_KEY.
+    public static func prewarmConnection(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        session: URLSession = .shared
+    ) {
+        guard let key = environment["OPENROUTER_API_KEY"], !key.isEmpty else { return }
+        var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/models")!)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 3
+        session.dataTask(with: request) { _, _, _ in }.resume()
+    }
+
     private let environment: [String: String]
     private let session: URLSession
 
