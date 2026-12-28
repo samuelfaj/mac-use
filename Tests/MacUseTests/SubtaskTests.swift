@@ -22,10 +22,30 @@ final class SubtaskTests: XCTestCase {
         XCTAssertTrue(task.allowedRisks.isEmpty)
     }
 
+    func testAGoalAloneIsEnough() throws {
+        // Nobody used the loop while it took five arguments. The goal is its own criterion, and the text
+        // the caller quoted in it is as literal as an input.
+        let task = try Subtask.parse(["goal": "Search for \"blue chairs\" and open “Oak chair”"])
+        XCTAssertTrue(task.verification.isEmpty)
+        XCTAssertEqual(Set(task.inputs.values), ["blue chairs", "Oak chair"])
+        XCTAssertTrue(try Subtask.parse(["goal": "Search for \"x\"", "inputs": [String: String]()]).inputs.isEmpty)
+    }
+
+    func testRiskyLabelsAreKnownInTheLanguagesOfTheProject() {
+        // An English-only list offered "Enviar" and "Excluir" to the model as harmless buttons.
+        for (label, risk) in [("Excluir conta", .delete), ("Apagar", .delete), ("Vaciar papelera", .delete), ("Enviar", .send), ("Publicar agora", .send),
+                              ("Compartir", .send), ("Finalizar compra", .purchase), ("Comprar", .purchase), ("Fechar", .close), ("Cerrar sesión", .close)] as [(String, RiskCategory)] {
+            XCTAssertTrue(RiskCategory.categories(label).contains(risk), label)
+        }
+        for label in ["Salvar", "Guardar", "Reenviado ontem", "Fechadura", "Compras recentes", "Pagamentos"] {
+            XCTAssertTrue(RiskCategory.categories(label).isEmpty, label)
+        }
+    }
+
     func testBareStringVerificationRejected() {
         assertRejects(base(["verification": "Saved"]), field: "verification")
         assertRejects(base(["verification": []]), field: "verification")
-        assertRejects(["goal": "x"], field: "verification")
+        assertRejects(base(["verification": Array(repeating: "Saved", count: 9)]), field: "verification")
         assertRejects(base(["goal": "  "]), field: "goal")
     }
 
@@ -46,6 +66,7 @@ final class SubtaskTests: XCTestCase {
 
     func testShortcutChordsValidated() throws {
         XCTAssertEqual(try Subtask.parse(base(["shortcuts": ["MOD+S": "save", "MOD+SHIFT+F12": "x", "ALT+ENTER": "y"]])).shortcuts.count, 3)
+        assertRejects(base(["shortcuts": Dictionary(uniqueKeysWithValues: (1...20).flatMap { key in ["MOD", "CTRL", "ALT"].map { ("\($0)+F\(key)", "x") } })]), field: "shortcuts")
         for bad in ["S", "mod+s", "MOD+", "MOD+F21", "MOD+F0", "MOD+AB", "S+MOD", "MOD+MOD2+S", "MOD+PAGE"] {
             assertRejects(base(["shortcuts": [bad: "x"]]), field: "shortcuts.\(bad)")
         }
@@ -77,6 +98,15 @@ final class SubtaskTests: XCTestCase {
         let json = redactor.redact(json: ["k": ["hunter2", 3, ["x": "a hunter"]]]) as! [String: Any]
         XCTAssertEqual(json["k"] as! NSArray, ["[secret]", 3, ["x": "a [secret]"]] as NSArray)
         XCTAssertEqual(SecretRedactor(secrets: [""]).redact("abc"), "abc")
+    }
+
+    func testARedactorOfARunFindsPartsOfALongSecretToo() throws {
+        let secret = "sk-live-" + (0..<40).map { "\($0 * 7919 % 9973)x" }.joined()
+        let redactor = SecretRedactor(subtask: try Subtask.parse(base(["inputs": ["key": secret], "secret_inputs": ["key"]])))
+        XCTAssertEqual(redactor.redact("Key: \(secret.prefix(60))… (\(secret.count) characters) …\(secret.suffix(40)) saved"), "Key: [secret]… (\(secret.count) characters) …[secret] saved")
+        XCTAssertEqual(redactor.redact("sk-live-0 is no part that tells anything"), "sk-live-0 is no part that tells anything")
+        // Outside a run whole field values are hidden this way, and a text that only starts like one has to stay readable.
+        XCTAssertEqual(SecretRedactor(secrets: ["https://shop.test/orders/81"]).redact("https://shop.test/orders/82"), "https://shop.test/orders/82")
     }
 
     func testGate() {

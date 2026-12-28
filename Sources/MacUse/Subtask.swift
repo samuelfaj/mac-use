@@ -19,24 +19,36 @@ public enum SubtaskError: Error, CustomStringConvertible, Equatable {
 public enum RiskCategory: String, CaseIterable, Sendable {
     case delete, send, purchase, close
 
+    /// English, then Portuguese and Spanish, the languages this project documents.
     private static let phrases: [RiskCategory: [String]] = [
-        .delete: ["delete", "remove", "erase", "trash", "discard", "clear all", "empty trash", "permanently"],
-        .send: ["send", "post", "publish", "share", "reply all", "forward", "tweet"],
+        .delete: ["delete", "remove", "erase", "trash", "discard", "clear all", "empty trash", "permanently",
+                  "excluir", "apagar", "remover", "deletar", "descartar", "lixeira", "esvaziar", "limpar tudo", "definitivamente",
+                  "eliminar", "borrar", "quitar", "papelera", "vaciar"],
+        .send: ["send", "post", "publish", "share", "reply all", "forward", "tweet",
+                "enviar", "postar", "publicar", "compartilhar", "responder a todos", "encaminhar",
+                "compartir", "reenviar"],
         .purchase: ["buy", "purchase", "pay", "checkout", "check out", "place order", "order now", "subscribe",
-                    "donate", "confirm payment"],
-        .close: ["close", "quit", "exit", "sign out", "log out", "logout", "shut down", "restart", "uninstall"],
+                    "donate", "confirm payment",
+                    "comprar", "pagar", "finalizar compra", "finalizar pedido", "fazer pedido", "confirmar pagamento", "assinar", "doar",
+                    "hacer pedido", "realizar pedido", "confirmar pago", "suscribirse", "suscribirme", "donar"],
+        .close: ["close", "quit", "exit", "sign out", "log out", "logout", "shut down", "restart", "uninstall",
+                 "fechar", "sair", "encerrar", "desconectar", "desligar", "reiniciar", "desinstalar",
+                 "cerrar", "salir", "apagar"],
     ]
+
+    /// One pattern per category, compiled once: a large window has hundreds of labels to check per decision.
+    private static let patterns: [(category: RiskCategory, pattern: NSRegularExpression)] = allCases.map { category in
+        let words = (phrases[category] ?? []).map { phrase in
+            phrase.split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: #"\s+"#)
+        }
+        return (category, try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}])(?:"# + words.joined(separator: "|") + #")(?![\p{L}\p{N}])"#))
+    }
 
     /// Every category whose whole-word phrase appears in the label.
     public static func categories(_ label: String) -> Set<RiskCategory> {
         let lowered = label.lowercased()
-        return Set(allCases.filter { category in
-            (phrases[category] ?? []).contains { phrase in
-                let words = phrase.split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }
-                let pattern = #"(?<![\p{L}\p{N}])"# + words.joined(separator: #"\s+"#) + #"(?![\p{L}\p{N}])"#
-                return lowered.range(of: pattern, options: .regularExpression) != nil
-            }
-        })
+        let range = NSRange(lowered.startIndex..., in: lowered)
+        return Set(patterns.filter { $0.pattern.firstMatch(in: lowered, range: range) != nil }.map(\.category))
     }
 
     public static func classify(_ label: String) -> RiskCategory? {
@@ -47,10 +59,16 @@ public enum RiskCategory: String, CaseIterable, Sendable {
 
 public struct SecretRedactor: Sendable {
     public static let placeholder = "[secret]"
+    /// That much of a secret is taken for a part of it.
+    private static let part = 16
     private let secrets: [String]
+    private let inParts: Bool
 
+    /// Also finds a secret that the screen shows only in part: a long value is read without its middle, and the text of
+    /// a page with its white space drawn together.
     public init(subtask: Subtask) {
-        self.init(secrets: subtask.secretInputs.compactMap { subtask.inputs[$0] })
+        let secrets = subtask.secretInputs.compactMap { subtask.inputs[$0] }
+        self.init(secrets: secrets + secrets.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }, inParts: true)
     }
 
     /// Best effort over unvalidated tool arguments, so errors raised before parsing never echo a secret.
@@ -64,13 +82,29 @@ public struct SecretRedactor: Sendable {
     }
 
     public init(secrets: [String]) {
+        self.init(secrets: secrets, inParts: false)
+    }
+
+    private init(secrets: [String], inParts: Bool) {
+        self.inParts = inParts
         self.secrets = Array(Set(secrets.filter { !$0.isEmpty })).sorted { $0.count > $1.count || ($0.count == $1.count && $0 < $1) }
     }
 
     public var isEmpty: Bool { secrets.isEmpty }
 
     public func redact(_ text: String) -> String {
-        secrets.reduce(text) { $0.replacingOccurrences(of: $1, with: Self.placeholder) }
+        var text = secrets.reduce(text) { $0.replacingOccurrences(of: $1, with: Self.placeholder) }
+        for secret in secrets where inParts && secret.count > Self.part {
+            while let start = text.range(of: secret.prefix(Self.part)) {
+                let length = secrets.map { zip(text[start.lowerBound...], $0).prefix { $0 == $1 }.count }.max() ?? 0
+                text.replaceSubrange(start.lowerBound..<max(start.upperBound, text.index(start.lowerBound, offsetBy: length)), with: Self.placeholder)
+            }
+            while let end = text.range(of: secret.suffix(Self.part)) {
+                let length = secrets.map { zip(text[..<end.upperBound].reversed(), $0.reversed()).prefix { $0 == $1 }.count }.max() ?? 0
+                text.replaceSubrange(min(end.lowerBound, text.index(end.upperBound, offsetBy: -length))..<end.upperBound, with: Self.placeholder)
+            }
+        }
+        return text
     }
 
     public func redact(json value: Any) -> Any {
@@ -85,6 +119,7 @@ public struct SecretRedactor: Sendable {
 
 public struct Subtask: Sendable, Equatable {
     public let goal: String
+    /// Empty when the caller gave none; the goal is then its own criterion.
     public let verification: [String]
     public let constraints: [String]
     /// Literal text the model may type; numbers and booleans are stored in their typed text form.
@@ -97,6 +132,14 @@ public struct Subtask: Sendable, Equatable {
     public let minConfidence: Double
     public let minMargin: Double
 
+    /// Names of the inputs taken from quotes in the goal. Such a text can also be the label of a button.
+    private static let quotedPrefix = "quoted_"
+    static func isQuoted(_ input: String) -> Bool { input.hasPrefix(quotedPrefix) }
+
+    /// One request to the decision model takes 16 questions, and each criterion is one.
+    static let maximumCriteria = 8
+    /// Each is one of the at most 255 steps the model chooses among.
+    static let maximumShortcuts = 50
     private static let modifiers: Set<String> = ["MOD", "CTRL", "ALT", "SHIFT"]
     private static let namedKeys: Set<String> = [
         "ENTER", "TAB", "ESCAPE", "SPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "PAGEUP", "PAGEDOWN",
@@ -111,7 +154,8 @@ public struct Subtask: Sendable, Equatable {
         guard let goal = obj["goal"] as? String, !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw fail("goal", "must be a non-empty string")
         }
-        let verification = try strings(obj["verification"], "verification", required: true)
+        let verification = obj["verification"] == nil ? [] : try strings(obj["verification"], "verification", required: true)
+        guard verification.count <= maximumCriteria else { throw fail("verification", "must have at most \(maximumCriteria) entries") }
         let constraints = try strings(obj["constraints"], "constraints", required: false)
 
         var inputs: [String: String] = [:]
@@ -128,6 +172,9 @@ public struct Subtask: Sendable, Equatable {
                     throw fail("inputs.\(name)", "must be a string, finite number or boolean")
                 }
             }
+        } else {
+            // Text the caller put in quotes in the goal is as literal as an input.
+            for (index, match) in goal.matches(of: #/["“]([^"“”]{1,200})["”]/#).enumerated() { inputs["\(quotedPrefix)\(index + 1)"] = String(match.1) }
         }
 
         var maxActions = 30
@@ -149,6 +196,7 @@ public struct Subtask: Sendable, Equatable {
                 guard let text = description as? String else { throw fail("shortcuts.\(chord)", "description must be a string") }
                 shortcuts[chord] = text
             }
+            guard shortcuts.count <= maximumShortcuts else { throw fail("shortcuts", "must have at most \(maximumShortcuts) entries") }
         }
 
         var allowedRisks = Set<RiskCategory>()

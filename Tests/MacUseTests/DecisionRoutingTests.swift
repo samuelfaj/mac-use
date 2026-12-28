@@ -104,7 +104,7 @@ final class DecisionRoutingTests: XCTestCase {
         XCTAssertNil(response["fallback_reason"])
         XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["nace-ai/drex-max-v2"])
         // A text decision gets a short primary timeout so a stuck drex-max-v2 still leaves time for d1.3-ultra.
-        XCTAssertEqual(ScriptedDecisionHTTP.calls.first?.timeout, 5)
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.first?.timeout, 3)
     }
 
     func testUnreachableDrexMaxFallsBackToLiquidAndSaysWhy() async throws {
@@ -120,6 +120,85 @@ final class DecisionRoutingTests: XCTestCase {
             XCTAssertTrue(reason.hasPrefix("nace-ai/drex-max-v2 "), reason)
             XCTAssertEqual((response["answers"] as? [String: [String: Any]])?["q"]?["noul"] as? Double, 0.9)
         }
+    }
+
+    func testAPrimaryThatJustTimedOutIsNotWaitedForAgainAtOnce() async throws {
+        // In a slow hour each step of a run waited three seconds for drex-max-v2 before d1.3-ultra was asked.
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(error: URLError(.timedOut)), "liquid/d1.3-ultra": .init(body: answered)])
+        let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
+        defer { session.invalidateAndCancel() }
+        _ = try await client.evaluate(request)
+        let second = try await client.evaluate(request)
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["nace-ai/drex-max-v2", "liquid/d1.3-ultra", "liquid/d1.3-ultra"])
+        XCTAssertTrue((second["fallback_reason"] as? String)?.contains("timed out") == true)
+        // With the fallback down too the primary still gets its chance, and its answer ends the detour.
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(body: answered), "liquid/d1.3-ultra": .init(status: 503)])
+        let third = try await client.evaluate(request)
+        XCTAssertNil(third["fallback_reason"])
+        _ = try await client.evaluate(request)
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["liquid/d1.3-ultra", "nace-ai/drex-max-v2", "nace-ai/drex-max-v2"])
+        // "Busy" comes back at once, so there is nothing to save by going round it.
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(status: 429), "liquid/d1.3-ultra": .init(body: answered)])
+        _ = try await client.evaluate(request)
+        _ = try await client.evaluate(request)
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["nace-ai/drex-max-v2", "liquid/d1.3-ultra", "nace-ai/drex-max-v2", "liquid/d1.3-ultra"])
+    }
+
+    func testBothModelsBusyAtOnceIsTriedOnceMore() async throws {
+        // One such moment ended a whole run before its first step.
+        let busy = ScriptedDecisionHTTP.Reply(status: 429)
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": busy, "liquid/d1.3-ultra": busy])
+        let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
+        defer { session.invalidateAndCancel() }
+        async let pending = client.evaluate(request)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.count, 2)
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(body: answered), "liquid/d1.3-ultra": busy])
+        let response = try await pending
+        XCTAssertNil(response["fallback_reason"])
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": busy, "liquid/d1.3-ultra": busy])
+        do {
+            _ = try await client.evaluate(request)
+            XCTFail("still busy is an error")
+        } catch { XCTAssertEqual(ScriptedDecisionHTTP.calls.count, 4, "and not asked for ever") }
+    }
+
+    func testASlowConnectionDoesNotEndARunWhileAModelCouldStillAnswer() async throws {
+        // On a bad connection d1.3-ultra was dropped after 3 s for a drex-max-v2 known to be slow, which then said
+        // that it was busy. Five runs ended that way.
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(error: URLError(.timedOut)), "liquid/d1.3-ultra": .init(body: answered)])
+        let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
+        defer { session.invalidateAndCancel() }
+        _ = try await client.evaluate(request)
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(body: answered), "liquid/d1.3-ultra": .init(status: 503)])
+        _ = try await client.evaluate(request)
+        let detour = ScriptedDecisionHTTP.calls
+        XCTAssertEqual(detour.map(\.model), ["liquid/d1.3-ultra", "nace-ai/drex-max-v2"])
+        XCTAssertEqual(detour[0].timeout, 12, accuracy: 0.5)
+
+        // Slow and then busy: only the busy one is asked once more. The slow one would be waited for a second time.
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(error: URLError(.timedOut)), "liquid/d1.3-ultra": .init(status: 429)])
+        async let pending = client.evaluate(request)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.count, 2)
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(error: URLError(.timedOut)), "liquid/d1.3-ultra": .init(body: answered)])
+        let response = try await pending
+        XCTAssertEqual(response["engine"] as? String, "liquid/d1.3-ultra")
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["liquid/d1.3-ultra"])
+    }
+
+    func testADecisionKeepsToTheTimeItsCallerHasLeft() async throws {
+        // Clients give up on a call after 60 s. A decision begun in the last second of a wait or a run could take 15 more.
+        ScriptedDecisionHTTP.script(["nace-ai/drex-max-v2": .init(status: 503), "liquid/d1.3-ultra": .init(status: 429)])
+        let (client, session) = transport(["OPENROUTER_API_KEY": "or-key"])
+        defer { session.invalidateAndCancel() }
+        let request = request
+        do {
+            _ = try await TypeSafeJevTransport.$deadline.withValue(DispatchTime.now().uptimeNanoseconds + 2_500_000_000) { try await client.evaluate(request) }
+            XCTFail("nobody answered")
+        } catch {}
+        XCTAssertEqual(ScriptedDecisionHTTP.calls.map(\.model), ["nace-ai/drex-max-v2", "liquid/d1.3-ultra"], "no time for a third try")
+        XCTAssertTrue(ScriptedDecisionHTTP.calls.allSatisfy { $0.timeout <= 2.5 }, "\(ScriptedDecisionHTTP.calls.map(\.timeout))")
     }
 
     func testRejectedRequestFailsLoudInsteadOfHidingTheBugBehindFallback() async throws {

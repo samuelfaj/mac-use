@@ -64,7 +64,7 @@ enum NativeSemanticTargetSearch {
 /// Decides when the UI has stopped reacting to a mutation. Notification source
 /// and clock are injected so the timing logic is testable without AX.
 public enum NativeSettle {
-    public static let firstNotificationWindow: TimeInterval = 0.6
+    public static let firstNotificationWindow: TimeInterval = 0.35
     public static let quietWindow: TimeInterval = 0.15
     public static let maximumDuration: TimeInterval = 2.0
 
@@ -88,11 +88,32 @@ public enum NativeSettle {
             )
         }
 
+        func seeingChange() -> Result { Result(settled: settled, elapsedMilliseconds: elapsedMilliseconds, reacted: true) }
+
         /// An accepted action is not a delivered one, so say when a change was seen. Silence is
         /// not evidence of the opposite: a page with its accessibility tree off changes without
         /// telling anyone, and calling that a no-op would invite repeating a toggle.
         public var effect: String { reacted == true ? "ui_changed" : "unverified" }
     }
+
+    /// How long to listen: `first` for a reaction to start, `quiet` for it to end. `observes` is false
+    /// when something else reads the window next, so the action does not have to.
+    struct Pace: Sendable {
+        let first: TimeInterval
+        let quiet: TimeInterval
+        var observes = true
+        static let full = Pace(first: firstNotificationWindow, quiet: quietWindow)
+        /// A step of a batch that is not the last: the next one names its own element, so it only
+        /// needs the reaction to start.
+        static let betweenSteps = Pace(first: 0.12, quiet: 0.03, observes: false)
+        /// A step whose follow-up is planned already: that one is checked against the window as it is then.
+        static let planned = Pace(first: firstNotificationWindow, quiet: 0.04)
+        /// The last step of a batch that ends with its own read.
+        static let beforeRead = Pace(first: firstNotificationWindow, quiet: quietWindow, observes: false)
+        /// Nothing was announced and nothing changed in the first window; some apps are slower.
+        static let secondLook = Pace(first: 0.25, quiet: quietWindow)
+    }
+    @TaskLocal static var pace = Pace.full
 
     /// `waitForNotification(timeout)` blocks up to `timeout` seconds and returns
     /// true when a notification arrived. No reaction within the first window
@@ -108,7 +129,7 @@ public enum NativeSettle {
             if elapsed >= maximumDuration {
                 return Result(settled: false, elapsedMilliseconds: milliseconds(elapsed), reacted: sawNotification)
             }
-            let window = sawNotification ? quietWindow : firstNotificationWindow
+            let window = sawNotification ? pace.quiet : pace.first
             let timeout = min(window, maximumDuration - elapsed)
             if waitForNotification(timeout) {
                 sawNotification = true
@@ -591,6 +612,8 @@ public struct ComputerUseNativeHostObservation: Sendable, Equatable {
 public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchecked Sendable {
     public struct Hooks: @unchecked Sendable {
         public var listWindows: @Sendable (String?) -> [ComputerUseNativeWindow]
+        /// One window looked up by id; nil falls back to `listWindows`.
+        public var window: (@Sendable (ComputerUseNativeHostTarget) -> ComputerUseNativeWindow?)?
         public var userActivity: @Sendable (ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity
         /// Observation-only read: does not wait for the 2s quiet window.
         public var observedUserActivity: @Sendable (ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity
@@ -631,6 +654,8 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         public var settleWatcher: @Sendable (ComputerUseNativeHostTarget) -> NativeSettleWatcher = {
             NativePlatform.settleWatcher(target: $0)
         }
+        /// Titles of the app's windows by id, to report the ones an action opened or closed; nil when they cannot be read.
+        public var appWindows: @Sendable (Int32) -> [UInt32: String]? = { _ in nil }
         /// The app in front, and a request to put one back there (see `returnFocus`).
         public var frontmostPID: @Sendable () -> Int32? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
         public var activateApp: @Sendable (Int32) -> Bool = { NSRunningApplication(processIdentifier: $0)?.activate(options: []) ?? false }
@@ -652,6 +677,14 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         /// Text recognition on a captured window image; evidence only.
         public var recognizeText: @Sendable (CGImage) async throws -> [OCRElement] = {
             try await OCRPerception.recognize($0)
+        }
+
+        /// The hooks production runs with.
+        public static var native: Hooks {
+            var hooks = Hooks()
+            hooks.window = { NativePlatform.window(target: $0) }
+            hooks.appWindows = { NativePlatform.appWindows(pid: $0) }
+            return hooks
         }
 
         public init(
@@ -891,7 +924,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
     /// much, so clicks read from it land elsewhere; a frame this size is passed through unchanged.
     public static let defaultMaxImageDimension = 1366
 
-    public init(hooks: Hooks = Hooks()) {
+    public init(hooks: Hooks = .native) {
         self.hooks = hooks
     }
 
@@ -900,14 +933,18 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             let bundleID = arguments["bundle_id"] as? String
                 ?? arguments["target_app"] as? String
             let windows = hooks.listWindows(bundleID)
-            return ComputerUseToolResult(text: encodeWindows(windows))
+            var result = ComputerUseToolResult(text: encodeWindows(windows))
+            if windows.isEmpty, let bundleID { result.content.append(.text("No window of \(bundleID) now. \(appsWithWindows())")) }
+            return result
         }
 
         guard let target = Self.target(from: arguments) else {
             return failure(.invalid_target, "target_pid and target_window_id are required")
         }
         guard let window = resolve(target: target, arguments: arguments) else {
-            return failure(.target_not_found, "the exact PID/window target is not present")
+            let siblings = hooks.listWindows(nil).filter { $0.target.pid == target.pid }
+            return failure(.target_not_found, "the exact PID/window target is not present. "
+                + (siblings.isEmpty ? appsWithWindows() : "Windows of this app now: \(encodeWindows(siblings))"))
         }
 
         switch name {
@@ -1045,16 +1082,21 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             // once, after the human-activity check, in mutate's final validation.
             let observation = await makeObservation(window: window, kind: .geometry)
             let frontBefore = hooks.frontmostPID()
-            let result = await NativeSnapshotStore.$actionToken.withValue(arguments["expected_state_token"] as? String) {
-                await mutate(
-                    name: name,
-                    target: target,
-                    window: window,
-                    observation: observation,
-                    tokenKind: kind,
-                    arguments: arguments
-                )
+            let windowsBefore = hooks.appWindows(target.pid)
+            var result = await NativeSnapshotStore.$actionToken.withValue(arguments["expected_state_token"] as? String) {
+                await Self.$windowsBefore.withValue(windowsBefore) {
+                    await mutate(
+                        name: name,
+                        target: target,
+                        window: window,
+                        observation: observation,
+                        tokenKind: kind,
+                        arguments: arguments
+                    )
+                }
             }
+            let opened = Self.opened(before: windowsBefore, now: hooks.appWindows(target.pid))
+            if !result.isError, !opened.isEmpty { result.content.append(.text("windows_opened: \(encode(opened))")) }
             return returnFocus(result, name: name, target: target, frontBefore: frontBefore)
         default:
             return failure(.invalid_target, "unsupported native computer-use operation: \(name)")
@@ -1066,7 +1108,10 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         arguments: [String: Any]
     ) -> ComputerUseNativeWindow? {
         let bundleID = arguments["target_app"] as? String
-        return hooks.listWindows(bundleID).first { $0.target == target }
+        guard let lookup = hooks.window else { return hooks.listWindows(bundleID).first { $0.target == target } }
+        guard let window = lookup(target) else { return nil }
+        if let bundleID, !NativePlatform.isNamed(NSRunningApplication(processIdentifier: target.pid), bundleID) { return nil }
+        return window
     }
 
     private func makeObservation(
@@ -1230,12 +1275,16 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         guard let freshWindow = resolve(target: target, arguments: arguments) else {
             return failure(.target_not_found, encodeObservation(observation))
         }
+        // An action on an element depends on that element, which is checked by itself: reading the
+        // whole window first cost seconds in a large one and could not change the answer.
+        let boundToElement = tokenKind == .semantic
+            && survivesChange(name: name, target: target, expected: expected, fresh: "", arguments: arguments)
         let freshObservation = await makeObservation(
             window: freshWindow,
-            kind: tokenKind,
+            kind: boundToElement ? .geometry : tokenKind,
             pixelScope: expectedPixelScope
         )
-        guard expected == freshObservation.stateToken
+        guard boundToElement || expected == freshObservation.stateToken
                 || survivesChange(name: name, target: target, expected: expected, fresh: freshObservation.stateToken, arguments: arguments) else {
             return failure(.stale_state_token, encodeObservation(freshObservation))
         }
@@ -1362,7 +1411,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             let settle = watcher.wait()
             return await semanticResult(
                 "native semantic action applied", target: target, arguments: arguments,
-                fallback: freshObservation, settle: settle
+                settle: settle, watcher: watcher
             )
         case "set_value":
             guard freshObservation.accessibilityPermission,
@@ -1394,6 +1443,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             }
             let watcher = hooks.settleWatcher(target)
             defer { watcher.cancel() }
+            let stopRequests = NativePlatform.stopRequestCount()
             let setResult: ComputerUseNativeSetValueResult
             switch selector {
             case .roleLabel(let role, let label): setResult = hooks.setValue(target, role, label, value, allowedRisks)
@@ -1420,9 +1470,10 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 let submitWatcher = hooks.settleWatcher(target)
                 defer { submitWatcher.cancel() }
                 var submitted = false
-                // The value is already set; a user takeover or window change during the settle must block both submit paths.
+                // The value is already set; a stop, a user takeover or a window change during the settle must block both submit paths.
                 func submitBlocked() -> ComputerUseToolResult? {
-                    if yieldsToUser, hooks.userActivity(target) == .human {
+                    if Task.isCancelled || NativePlatform.stopRequestCount() != stopRequests
+                        || (yieldsToUser && hooks.userActivity(target) == .human) {
                         return failure(.human_activity, "value set; submit_key \(submitKey) not applied\n\(encodeObservation(freshObservation))")
                     }
                     guard let current = resolve(target: target, arguments: arguments) else {
@@ -1452,7 +1503,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                     message += "; submit_key \(submitKey) not applied: target not focused (use restore_window first)"
                 }
             }
-            return await semanticResult(message, target: target, arguments: arguments, fallback: freshObservation, settle: settle)
+            return await semanticResult(message, target: target, arguments: arguments, settle: settle)
         case "menu_shortcut":
             guard freshObservation.accessibilityPermission,
                   freshObservation.capabilities.contains("semantic_ax") else {
@@ -1490,7 +1541,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             let settle = watcher.wait()
             return await semanticResult(
                 "native menu shortcut applied", target: target, arguments: arguments,
-                fallback: freshObservation, settle: settle
+                settle: settle, watcher: watcher
             )
         case "restore_window":
             guard let currentWindow = resolve(target: target, arguments: arguments) else {
@@ -1530,7 +1581,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             let settle = watcher.wait()
             return await semanticResult(
                 "native background typing applied", target: target, arguments: arguments,
-                fallback: freshObservation, settle: settle
+                settle: settle
             )
         default:
             return failure(.invalid_target, "unsupported native mutation")
@@ -1576,14 +1627,60 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         _ message: String,
         target: ComputerUseNativeHostTarget,
         arguments: [String: Any],
-        fallback: ComputerUseNativeHostObservation,
-        settle: NativeSettle.Result
+        settle: NativeSettle.Result,
+        watcher: NativeSettleWatcher? = nil
     ) async -> ComputerUseToolResult {
-        guard let postWindow = resolve(target: target, arguments: arguments) else {
-            return failure(.target_not_found, encodeObservation(fallback))
+        guard NativeSettle.pace.observes else {
+            return ComputerUseToolResult(text: "\(message)\n\(encode(["effect": settle.effect, "settle_ms": settle.elapsedMilliseconds]))")
         }
-        let post = await makeObservation(window: postWindow, kind: .semantic)
-        return ComputerUseToolResult(text: "\(message)\n\(encodeObservation(post, settle: settle))")
+        let before = (arguments["expected_state_token"] as? String).flatMap { NativeSnapshotStore.shared.tree(target: target, token: $0) }
+        guard let outcome = await outcome(target: target, before: before, settle: settle, watcher: watcher) else {
+            // The action was accepted and its window is gone: that is its result, not a wrong target.
+            return ComputerUseToolResult(text: "\(message)\n\(encode(["effect": "ui_changed", "window_closed": true, "settle_ms": settle.elapsedMilliseconds]))")
+        }
+        return ComputerUseToolResult(text: "\(message)\n\(encodeObservation(outcome.observation, settle: outcome.settle))"
+            + (outcome.changes.map { "\nchanges:\n\($0)" } ?? ""))
+    }
+
+    /// The window once an action has settled: a token for the next one and the rows that differ from
+    /// `before`, the tree the caller had read. Nil when the window is gone. Not every app announces what
+    /// it does, so the window is looked at a second time before nothing is said to have changed.
+    func outcome(
+        target: ComputerUseNativeHostTarget, before: String?, settle: NativeSettle.Result, watcher: NativeSettleWatcher?
+    ) async -> (observation: ComputerUseNativeHostObservation, changes: String?, settle: NativeSettle.Result)? {
+        guard let window = resolve(target: target, arguments: [:]),
+              !Self.closed(target: target, before: Self.windowsBefore, now: hooks.appWindows(target.pid)) else { return nil }
+        func read() async -> (post: ComputerUseNativeHostObservation, changes: String?) {
+            let post = await makeObservation(window: window, kind: .semantic)
+            let after = NativeSnapshotStore.shared.tree(target: target, token: post.stateToken)
+            return (post, before.flatMap { old in after.flatMap { UITreeRows.changes(from: old, to: $0) } })
+        }
+        var settle = settle
+        var (post, changes) = await read()
+        if settle.reacted == false, changes == UITreeRows.nothingChanged, let watcher {
+            settle = settle.combined(with: NativeSettle.$pace.withValue(.secondLook) { watcher.wait() })
+            (post, changes) = await read()
+        }
+        if let changes, changes != UITreeRows.nothingChanged { settle = settle.seeingChange() }
+        NativeSnapshotStore.shared.deliver(token: post.stateToken, target: target)
+        return (post, changes, settle)
+    }
+
+    /// The app's windows when the action in progress started.
+    @TaskLocal private static var windowsBefore: [UInt32: String]?
+
+    /// Whether the action closed its window. The window server still draws it for a moment, and often
+    /// keeps it off screen afterwards, so Accessibility is asked.
+    static func closed(target: ComputerUseNativeHostTarget, before: [UInt32: String]?, now: [UInt32: String]?) -> Bool {
+        guard let now else { return false }
+        return before?[target.windowID] != nil && now[target.windowID] == nil
+    }
+
+    /// Windows the app has now and did not have before an action, with the ids to act on them.
+    static func opened(before: [UInt32: String]?, now: [UInt32: String]?) -> [[String: Any]] {
+        guard let before else { return [] }
+        return (now ?? [:]).filter { before[$0.key] == nil }.sorted { $0.key < $1.key }
+            .map { ["target_window_id": Int($0.key), "title": $0.value] }
     }
 
     /// nil when the argument is absent; an empty list allows no risky category.
@@ -1617,6 +1714,12 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
 
     /// What to do next, for the refusals a caller can act on. A bare code sent agents into
     /// repeating the same call.
+    static func unreadableWindowHint(isScreenLocked: Bool) -> String {
+        isScreenLocked
+            ? "the screen is locked, and until the user unlocks it macOS lets no window be read or used. Tell the user; do not retry."
+            : "the app did not answer. Try once more, or read another window."
+    }
+
     private static func hint(for error: Failure) -> String? {
         switch error {
         case .human_activity: return ChromeProfileComputerUseBackend.humanActivityHint
@@ -1625,6 +1728,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         case .target_not_found: return "that pid and window id are not on the window list now. Call list_windows."
         case .focus_required: return "this route needs the exact window focused. Use click, press_key or hotkey with delivery_mode: \"foreground\", or restore_window, when the work cannot be done in the background."
         case .semantic_action_failed: return "the accessibility action was not accepted or the selector did not match exactly one element. Read the window again; if the element is there, use click with element_id and action: \"pointer\"."
+        case .ui_tree_unavailable: return unreadableWindowHint(isScreenLocked: NativePlatform.isScreenLocked)
         case .pixel_target_not_renderable: return "the window is minimized or off screen, so there are no pixels to act on. Use the accessibility tools, or restore_window."
         default: return nil
         }
@@ -1695,6 +1799,10 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             ) as Any
         }
         return encode(object)
+    }
+
+    private func appsWithWindows() -> String {
+        "Apps with windows: " + Set(hooks.listWindows(nil).compactMap(\.bundleIdentifier)).sorted().joined(separator: ", ")
     }
 
     private func encodeWindows(_ windows: [ComputerUseNativeWindow]) -> String {
@@ -1986,8 +2094,8 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         }
     }
 
+    /// JSON 0 and 1 arrive as NSNumber and also bridge to Bool, so ask for the underlying type.
     private static func isBooleanNumber(_ value: Any?) -> Bool {
-        if value is Bool { return true }
         guard let number = value as? NSNumber else { return false }
         return CFGetTypeID(number as CFTypeRef) == CFBooleanGetTypeID()
     }
@@ -2119,7 +2227,8 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
     static func encodePreparedCapture(
         image: CGImage,
         region: CGRect?,
-        maxDimension: Int = 0
+        maxDimension: Int = 0,
+        frameSize: [Int]? = nil
     ) -> ComputerUseNativeCaptureResult {
         guard image.width > 0,
               image.height > 0,
@@ -2128,7 +2237,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
               image.height <= maximumCapturePixelCount / image.width else {
             return .unavailable("capture_too_large")
         }
-        let sourcePixelSize = [image.width, image.height]
+        let sourcePixelSize = frameSize ?? [image.width, image.height]
         let output: CGImage
         if let region {
             guard region.origin.x >= 0,
@@ -2149,7 +2258,8 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         } else {
             output = scaled(image, limit: maxDimension) ?? image
         }
-        return encodeCapture(output, sourcePixelSize: sourcePixelSize, scaledDown: region == nil && output !== image)
+        return encodeCapture(output, sourcePixelSize: sourcePixelSize,
+                             scaledDown: region == nil && [output.width, output.height] != sourcePixelSize)
     }
 
     static let screenshotJPEGQuality = 0.8
@@ -2368,7 +2478,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 // Skip other apps before any AX call; a busy app elsewhere must not slow this lookup.
                 if let pid, ownerPid != pid { return nil }
                 let app = NSRunningApplication(processIdentifier: ownerPid)
-                if let bundleID, app?.bundleIdentifier != bundleID { return nil }
+                if let bundleID, !isNamed(app, bundleID) { return nil }
                 let bounds = (info[kCGWindowBounds as String] as? NSDictionary)
                     .flatMap { CGRect(dictionaryRepresentation: $0) } ?? .zero
                 let isOnScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
@@ -2384,6 +2494,60 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                     isMinimized: !isOnScreen,
                     bounds: bounds
                 )
+            }
+        }
+
+        /// The window server answers for one window id in about 0.1 ms; listing every window and asking
+        /// off-screen apps about theirs takes about 30 ms and can stall on a busy app.
+        static func window(target: ComputerUseNativeHostTarget) -> ComputerUseNativeWindow? {
+            let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(target.windowID)) as? [[String: Any]])?.first
+            let title = info?[kCGWindowName as String] as? String ?? ""
+            let isOnScreen = (info?[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            // It finds no window of a hidden app, and an untitled off-screen surface needs the Accessibility
+            // check that listWindows makes.
+            guard let info, (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == target.pid,
+                  (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == target.windowID, isOnScreen || !title.isEmpty else {
+                return listWindows(bundleID: nil, pid: target.pid).first { $0.target == target }
+            }
+            return ComputerUseNativeWindow(
+                target: target, title: title,
+                bundleIdentifier: NSRunningApplication(processIdentifier: target.pid)?.bundleIdentifier,
+                isOnScreen: isOnScreen, isMinimized: !isOnScreen,
+                bounds: (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } ?? .zero
+            )
+        }
+
+        /// Whether a caller's word for an app means this one: its bundle id, or a name it goes by. Some
+        /// apps put invisible characters in their name.
+        static func isNamed(_ app: NSRunningApplication?, _ name: String) -> Bool {
+            func plain(_ text: String) -> String {
+                String(String.UnicodeScalarView(text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+                    .trimmingCharacters(in: .whitespaces).lowercased()
+            }
+            guard let app else { return false }
+            return [app.bundleIdentifier, app.localizedName, app.bundleURL?.deletingPathExtension().lastPathComponent]
+                .contains { $0.map(plain) == plain(name) }
+        }
+
+        /// The windows of the app a caller named, the one it has focused first.
+        public static func windows(ofApp name: String) -> [ComputerUseNativeWindow] {
+            NSWorkspace.shared.runningApplications.filter { isNamed($0, name) }.flatMap { app -> [ComputerUseNativeWindow] in
+                let element = AXUIElementCreateApplication(app.processIdentifier)
+                let ids = (axWindows(of: element) ?? []).compactMap(windowID(of:))
+                // The focused window can be a sheet, which is read as part of its window and not by itself.
+                let focused = elementAttribute(kAXFocusedWindowAttribute as CFString, from: element).flatMap(windowID(of:)).flatMap { ids.contains($0) ? $0 : nil }
+                let order = focused.map { [$0] + ids } ?? ids
+                let windows = listWindows(bundleID: nil, pid: app.processIdentifier)
+                let known = windows.filter { order.contains($0.target.windowID) }
+                return (known.isEmpty ? windows : known).sorted {
+                    (order.firstIndex(of: $0.target.windowID) ?? .max) < (order.firstIndex(of: $1.target.windowID) ?? .max)
+                }
+            }
+        }
+
+        static func appWindows(pid: Int32) -> [UInt32: String]? {
+            axWindows(of: AXUIElementCreateApplication(pid))?.reduce(into: [:]) { result, window in
+                if let id = windowID(of: window) { result[id] = title(of: window) ?? "" }
             }
         }
 
@@ -2431,9 +2595,18 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             return matches.count == 1 && matches[0].target == target
         }
 
+        /// A grant lasts until the process is told otherwise, and asking takes about 3 ms, several times per call.
         public static func screenCapturePermission() -> Bool {
-            CGPreflightScreenCaptureAccess()
+            permissionLock.lock()
+            defer { permissionLock.unlock() }
+            if Date() < screenCaptureGrantedUntil { return true }
+            guard CGPreflightScreenCaptureAccess() else { return false }
+            screenCaptureGrantedUntil = Date().addingTimeInterval(30)
+            return true
         }
+
+        private static let permissionLock = NSLock()
+        private static var screenCaptureGrantedUntil = Date.distantPast
 
         /// First ancestor executable that lives inside an `.app` bundle (the
         /// TCC-responsible app for this helper), else the top-most non-launchd
@@ -2681,6 +2854,11 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             activityTap.start()
         }
 
+        /// While it is, macOS answers with no window content, whatever the permissions.
+        static var isScreenLocked: Bool {
+            (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+        }
+
         public static func stopRequestCount() -> Int {
             _ = activityTap.startWithoutWaiting()
             return activityMonitor.stopRequestCount()
@@ -2738,8 +2916,11 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             guard height <= ComputerUseNativeHostBackend.maximumCapturePixelCount / width else {
                 return .unavailable("capture_too_large")
             }
-            configuration.width = width
-            configuration.height = height
+            // Scaling on the GPU costs nothing measurable; on the CPU it took as long as the capture.
+            let ratio = region == nil && maxDimension > 0 ? min(1, Double(maxDimension) / Double(max(width, height))) : 1
+            configuration.width = max(1, Int((Double(width) * ratio).rounded()))
+            configuration.height = max(1, Int((Double(height) * ratio).rounded()))
+            configuration.scalesToFit = true
             configuration.showsCursor = false
             let imageResult: Result<CGImage, CaptureImageFailure>
             let usedQuartzFallback: Bool
@@ -2758,7 +2939,8 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 switch ComputerUseNativeHostBackend.encodePreparedCapture(
                     image: image,
                     region: region,
-                    maxDimension: maxDimension
+                    maxDimension: maxDimension,
+                    frameSize: usedQuartzFallback ? nil : [width, height]
                 ) {
                 case .success(let capture):
                     return usedQuartzFallback ? .quartzFallback(capture) : .success(capture)
@@ -3049,6 +3231,9 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             kAXFocusedUIElementChangedNotification, kAXLayoutChangedNotification,
             kAXTitleChangedNotification, kAXWindowCreatedNotification,
             kAXSelectedChildrenChangedNotification, kAXMenuOpenedNotification,
+            kAXSheetCreatedNotification, kAXFocusedWindowChangedNotification, kAXSelectedTextChangedNotification,
+            kAXSelectedRowsChangedNotification, kAXRowCountChangedNotification,
+            "AXLiveRegionChanged", "AXLoadComplete", "AXExpandedChanged",
         ]
 
         private static let settleCallback: AXObserverCallback = { _, _, _, refcon in
@@ -3111,6 +3296,20 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             status == .attributeUnsupported || status == .noValue
         }
 
+        /// The single element with this role and label in one read of the window; the complete walk is
+        /// kept for a label that is not on screen.
+        private static func uniqueElement(target: ComputerUseNativeHostTarget, role: String, label: String) -> AXUIElement? {
+            guard let window = exactAXWindow(target: target) else { return nil }
+            var budget = TreeBudget()
+            _ = serialize(element: window, depth: 0, budget: &budget)
+            let matches = budget.identities.indices.filter {
+                let identity = budget.identities[$0]
+                return identity.role == role && (identity.title == label || identity.description == label)
+            }
+            if matches.count == 1 { return budget.elements[matches[0]] }
+            return matches.isEmpty ? uniqueElement(in: window, role: role, label: label) : nil
+        }
+
         private static func uniqueElement(
             in window: AXUIElement,
             role: String,
@@ -3155,25 +3354,21 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             label: String
         ) -> Bool {
             guard AXIsProcessTrusted(),
-                  let window = exactAXWindow(target: target),
-                  let match = uniqueElement(in: window, role: role, label: label) else { return false }
-            return AXUIElementPerformAction(match, kAXPressAction as CFString) == .success
+                  let match = uniqueElement(target: target, role: role, label: label) else { return false }
+            return press(match)
         }
 
-        /// Depth-first element at `ax_<index>`, using the serializer's limits.
-        private static func element(atIndex wanted: Int, in window: AXUIElement) -> AXUIElement? {
-            var counter = 0
-            var found: AXUIElement?
-            func visit(_ element: AXUIElement, depth: Int) {
-                guard found == nil, depth <= NativeElementID.maximumDepth,
-                      counter < NativeElementID.maximumNodes else { return }
-                let index = counter
-                counter += 1
-                if index == wanted { found = element; return }
-                for child in children(of: element) { visit(child, depth: depth + 1) }
-            }
-            visit(window, depth: 0)
-            return found
+        private static func press(_ element: AXUIElement) -> Bool {
+            let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+            let role = attribute(kAXRoleAttribute as CFString, from: element) as? String
+            guard selectsRow(role, result) else { return result == .success }
+            guard let row = role == kAXRowRole as String ? element : elementAttribute(kAXParentAttribute as CFString, from: element) else { return false }
+            return AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success
+        }
+
+        /// A list knows no press on a row or a cell; a click there selects the row. A press that timed out may have arrived.
+        static func selectsRow(_ role: String?, _ result: AXError) -> Bool {
+            [kAXRowRole as String, kAXCellRole as String].contains(role) && result != .success && result != .cannotComplete
         }
 
         /// The element the caller was shown as `id`. Counting to position n of today's tree
@@ -3183,16 +3378,13 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             switch NativeSnapshotStore.shared.resolve(target: target, index: index, token: NativeSnapshotStore.actionToken,
                                                       identity: identity(of:)) {
             case .found(let element): return element
-            case .changed: return nil
-            case .unknown:
-                guard let window = exactAXWindow(target: target) else { return nil }
-                return element(atIndex: index, in: window)
+            case .changed, .unknown: return nil
             }
         }
 
         public static func semanticAction(target: ComputerUseNativeHostTarget, elementID: String) -> Bool {
             guard let match = element(target: target, id: elementID) else { return false }
-            return AXUIElementPerformAction(match, kAXPressAction as CFString) == .success
+            return press(match)
         }
 
         public static func semanticConfirm(target: ComputerUseNativeHostTarget, elementID: String) -> Bool {
@@ -3315,15 +3507,17 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             title: String,
             allowedRisks: Set<RiskCategory>?
         ) -> ComputerUseNativeSetValueResult {
-            guard AXUIElementPerformAction(popUp, kAXPressAction as CFString) == .success else {
+            func openMenu() -> AXUIElement? {
+                children(of: popUp).first { (attribute(kAXRoleAttribute as CFString, from: $0) as? String) == kAXMenuRole as String }
+            }
+            // Pressing one that is open already is refused or closes it.
+            var menu = openMenu()
+            guard menu != nil || AXUIElementPerformAction(popUp, kAXPressAction as CFString) == .success else {
                 return .failed("could not open the pop-up button")
             }
-            var menu: AXUIElement?
             let deadline = Date().addingTimeInterval(1.0)
             while menu == nil, Date() < deadline {
-                menu = children(of: popUp).first {
-                    (attribute(kAXRoleAttribute as CFString, from: $0) as? String) == kAXMenuRole as String
-                }
+                menu = openMenu()
                 if menu == nil { Thread.sleep(forTimeInterval: 0.02) }
             }
             guard let menu else { return .failed("pop-up menu did not open") }
@@ -3450,15 +3644,35 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         public static func uiTree(target: ComputerUseNativeHostTarget) -> String? {
             guard AXIsProcessTrusted(), let window = exactAXWindow(target: target) else { return nil }
             enableWebAccessibility(target: target, window: window)
-            var budget = TreeBudget()
-            let tree = serialize(element: window, depth: 0, budget: &budget)
+            let (tree, budget, numbers) = read(window, target: target)
             guard JSONSerialization.isValidJSONObject(tree),
                   let data = try? JSONSerialization.data(withJSONObject: tree, options: [.sortedKeys]),
                   let result = String(data: data, encoding: .utf8) else {
                 return nil
             }
-            NativeSnapshotStore.shared.publish(target: target, tree: result, elements: budget.elements, identities: budget.identities)
+            NativeSnapshotStore.shared.publish(target: target, tree: result, elements: budget.elements, identities: budget.identities, numbers: numbers)
             return result
+        }
+
+        /// The same walk as `uiTree`, for callers that need the elements rather than text.
+        static func readElements(target: ComputerUseNativeHostTarget) -> (tree: [String: Any], elements: [AXUIElement])? {
+            guard AXIsProcessTrusted(), let window = exactAXWindow(target: target) else { return nil }
+            let (tree, budget, _) = read(window, target: target)
+            return (tree, budget.elements)
+        }
+
+        /// The walk counts elements by position; the ids a caller sees are numbers that stay with an element.
+        private static func read(_ window: AXUIElement, target: ComputerUseNativeHostTarget) -> (tree: [String: Any], budget: TreeBudget, numbers: [Int]) {
+            var budget = TreeBudget()
+            let tree = serialize(element: window, depth: 0, budget: &budget)
+            let numbers = NativeSnapshotStore.shared.numbers(target: target, elements: budget.elements)
+            func renumbered(_ node: [String: Any]) -> [String: Any] {
+                var node = node
+                if let id = node["id"] as? String, let position = NativeElementID.index(id) { node["id"] = "ax_\(numbers[position])" }
+                if let children = node["children"] as? [[String: Any]] { node["children"] = children.map(renumbered) }
+                return node
+            }
+            return (numbers == Array(numbers.indices) ? tree : renumbered(tree), budget, numbers)
         }
 
         public static func leftClick(
@@ -3673,6 +3887,13 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 self.batch = NativePlatform.batchAttributes(names, of: element)
             }
 
+            /// A node already read as part of a hierarchy; nil when it is not in it.
+            init?(_ element: AXUIElement, in hierarchy: NSDictionary) {
+                guard let node = hierarchy[element] as? [String: NSDictionary] else { return nil }
+                self.element = element
+                self.batch = node.compactMapValues { $0["value"].map { .value($0 as CFTypeRef) } }
+            }
+
             func lookup(_ name: String) -> AttributeRead {
                 if let batch {
                     return batch[name] ?? .absent
@@ -3716,12 +3937,15 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             return Unmanaged<AXValue>.fromOpaque(pointer).takeUnretainedValue()
         }
 
+        /// Behind a locked screen an app names itself as its only window. Read as one, a hidden Calculator was an
+        /// endless nest of itself, and the title they share made it pass for the window that was asked for.
         static func mergeWindows<T>(
-            primary: [T], fallbacks: () -> [T], equal: (T, T) -> Bool
+            primary: [T], fallbacks: () -> [T], app: T, equal: (T, T) -> Bool
         ) -> [T] {
+            let primary = primary.filter { !equal($0, app) }
             guard primary.isEmpty else { return primary }
             var merged: [T] = []
-            for candidate in fallbacks() where !merged.contains(where: { equal($0, candidate) }) {
+            for candidate in fallbacks() where !equal(candidate, app) && !merged.contains(where: { equal($0, candidate) }) {
                 merged.append(candidate)
             }
             return merged
@@ -3738,10 +3962,27 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                     (attribute(kAXRoleAttribute as CFString, from: $0) as? String) == "AXWindow"
                 }
                 return fallbacks
-            }, equal: { CFEqual($0, $1) })
+            }, app: app, equal: { CFEqual($0, $1) })
+        }
+
+        private typealias WindowIDFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+        private static let windowIDFunction: WindowIDFunction? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
+            .map { unsafeBitCast($0, to: WindowIDFunction.self) }
+
+        private static func windowID(of element: AXUIElement) -> CGWindowID? {
+            var id = CGWindowID(0)
+            guard let windowIDFunction, windowIDFunction(element, &id) == .success, id != 0 else { return nil }
+            return id
         }
 
         static func exactAXWindow(target: ComputerUseNativeHostTarget) -> AXUIElement? {
+            if let match = axWindows(of: AXUIElementCreateApplication(target.pid))?.first(where: { windowID(of: $0) == target.windowID }) {
+                return match
+            }
+            return axWindowByFrame(target: target)
+        }
+
+        private static func axWindowByFrame(target: ComputerUseNativeHostTarget) -> AXUIElement? {
             let quartzWindows = listWindows(bundleID: nil, pid: target.pid)
             guard let targetQuartzWindow = quartzWindows.first(where: { $0.target == target }) else {
                 return nil
@@ -3840,6 +4081,62 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             var identities: [NativeSnapshotStore.Identity] = []
         }
 
+        private typealias CopyHierarchyFunction = @convention(c) (AXUIElement, CFArray, CFDictionary?, UnsafeMutablePointer<CFTypeRef?>) -> AXError
+        private static let copyHierarchyFunction: CopyHierarchyFunction? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "AXUIElementCopyHierarchy")
+            .map { unsafeBitCast($0, to: CopyHierarchyFunction.self) }
+
+        /// Every node under `element` with the serializer's attributes, read in one round trip.
+        /// The app answers it in one go, so it is asked for one row at a time and never for a window.
+        private static func hierarchy(of element: AXUIElement) -> NSDictionary? {
+            guard let copyHierarchyFunction else { return nil }
+            var result: CFTypeRef?
+            guard copyHierarchyFunction(element, rowAttributeNames as CFArray, ["AXCHAA": [kAXChildrenAttribute]] as CFDictionary, &result) == .success else { return nil }
+            return result as? NSDictionary
+        }
+
+        private static let listRoles: Set<String> = ["AXTable", "AXOutline", "AXList", "AXGrid"]
+
+        /// Set when nothing on screen matched a query: every row of a list is searched for these words
+        /// and only the rows that hold one are returned.
+        @TaskLocal static var rowNeedles: [String] = []
+        private static let rowSearchSeconds = 3.0
+
+        private static func matchingRows(_ rows: [AXUIElement], until deadline: Date) -> [(row: AXUIElement, hierarchy: NSDictionary)] {
+            var found: [(row: AXUIElement, hierarchy: NSDictionary)] = []
+            for row in rows where found.count < 50 && Date() < deadline {
+                guard let hierarchy = hierarchy(of: row) else { continue }
+                let hit = hierarchy.allValues.contains { node in
+                    ((node as? NSDictionary)?.allValues ?? []).contains { attribute in
+                        guard let text = (attribute as? NSDictionary)?["value"] as? String else { return false }
+                        let lowered = text.lowercased()
+                        return rowNeedles.contains { lowered.contains($0) }
+                    }
+                }
+                if hit { found.append((row, hierarchy)) }
+            }
+            return found
+        }
+
+        /// Rows of a list that are on screen. A mail or notes list holds thousands of rows, and asking for
+        /// each one makes the app build it; the tree limit was then spent on rows nobody could see.
+        private static func visibleRows(of element: AXUIElement, role: String?, children: [AXUIElement]) -> (header: [AXUIElement], rows: [AXUIElement], total: Int?)? {
+            guard let role, listRoles.contains(role), children.count > 1 else { return nil }
+            for name in [kAXVisibleRowsAttribute, kAXVisibleChildrenAttribute] {
+                guard let rows = attribute(name as CFString, from: element).flatMap(axElements(from:)), !rows.isEmpty,
+                      rows.count < children.count else { continue }
+                var total: CFIndex = 0
+                let isCounted = AXUIElementGetAttributeValueCount(element, kAXRowsAttribute as CFString, &total) == .success
+                return (elementAttribute(kAXHeaderAttribute as CFString, from: element).map { [$0] } ?? [], rows, isCounted ? total : nil)
+            }
+            return nil
+        }
+
+        /// The columns and the header of a table are among its children and can be found by a search, so where it counts its
+        /// rows only rows are counted. `shown` are the roles of what is listed.
+        static func hiddenRows(_ total: Int?, _ children: Int, shown: [String?]) -> Int {
+            max(0, total.map { $0 - shown.filter { $0 == kAXRowRole as String }.count } ?? children - shown.count)
+        }
+
         /// The attributes a caller recognizes a control by. Values and layout are left out:
         /// they change while the control stays the same control.
         private static let identityAttributeNames = [
@@ -3850,14 +4147,26 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
             kAXIdentifierAttribute, kAXValueAttribute, kAXChildrenAttribute
         ]
+        /// Only a row of a list and its cells can be chosen, and each attribute takes time for every element.
+        private static let rowAttributeNames = nodeAttributeNames + [kAXSelectedAttribute]
 
         static func identity(of element: AXUIElement) -> NativeSnapshotStore.Identity? {
             NodeAttributes(element, names: identityAttributeNames).identity
         }
 
+        static let valueLimit = 200
+
+        /// A long text with its length and its end, or what is typed into it would not show.
+        static func abridged(_ text: String) -> String {
+            let rest = text.dropFirst(valueLimit), end = rest.suffix(40)
+            return end.startIndex == rest.startIndex ? text : "\(text.prefix(valueLimit))… (\(text.utf16.count) characters) …\(end)"
+        }
+
         private static func serialize(
             element: AXUIElement,
             depth: Int,
+            hierarchy: NSDictionary? = nil,
+            isInList: Bool = false,
             budget: inout TreeBudget
         ) -> [String: Any] {
             guard depth <= NativeElementID.maximumDepth, budget.nodes < NativeElementID.maximumNodes else {
@@ -3866,9 +4175,12 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             var result: [String: Any] = ["id": "ax_\(budget.nodes)"]
             budget.nodes += 1
             budget.elements.append(element)
-            let attributes = NodeAttributes(element, names: nodeAttributeNames)
+            let attributes = hierarchy.flatMap { NodeAttributes(element, in: $0) } ?? NodeAttributes(element, names: isInList ? rowAttributeNames : nodeAttributeNames)
             budget.identities.append(attributes.identity ?? .init())
-            if let role = attributes.string(kAXRoleAttribute) { result["role"] = role }
+            if let role = attributes.string(kAXRoleAttribute) {
+                result["role"] = role
+                if ["AXRow", "AXCell"].contains(role), attributes.raw(kAXSelectedAttribute) as? Bool == true { result["selected"] = true }
+            }
             if let subrole = attributes.string(kAXSubroleAttribute) {
                 result["subrole"] = subrole
             }
@@ -3883,16 +4195,24 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             }
             if let raw = attributes.raw(kAXValueAttribute) {
                 if let value = raw as? String, !value.isEmpty {
-                    result["value"] = String(value.prefix(200))
+                    result["value"] = abridged(value)
                 } else if let number = raw as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID() {
                     result["value"] = number.stringValue
                 }
             }
-            let actions = actionNames(of: element)
-            if !actions.isEmpty { result["actions"] = actions }
             if let children = attributes.raw(kAXChildrenAttribute).flatMap(axElements(from:)),
                !children.isEmpty {
-                result["children"] = children.map { serialize(element: $0, depth: depth + 1, budget: &budget) }
+                if hierarchy == nil, let list = visibleRows(of: element, role: attributes.string(kAXRoleAttribute), children: children) {
+                    let found = rowNeedles.isEmpty ? (list.header + list.rows).map { ($0, Self.hierarchy(of: $0)) }
+                        : matchingRows(children, until: Date().addingTimeInterval(rowSearchSeconds)).map { ($0.row, $0.hierarchy) }
+                    let listed = found.map { serialize(element: $0.0, depth: depth + 1, hierarchy: $0.1, isInList: true, budget: &budget) }
+                    result["children"] = listed
+                    let hidden = hiddenRows(list.total, children.count, shown: listed.map { $0["role"] as? String })
+                    if hidden > 0 { result["rows_not_visible"] = hidden }
+                } else {
+                    let isInList = attributes.string(kAXRoleAttribute).map { listRoles.contains($0) || $0 == kAXRowRole as String } ?? false
+                    result["children"] = children.map { serialize(element: $0, depth: depth + 1, hierarchy: hierarchy, isInList: isInList, budget: &budget) }
+                }
             }
             return result
         }

@@ -34,11 +34,10 @@ struct MacUseServer {
         }
         TypeSafeJevTransport.prewarmConnection()
         Task.detached {
-            while let line = readLine() {
-                if let response = await handler.handle(line) {
-                    FileHandle.standardOutput.write(Data((response + "\n").utf8))
-                }
-            }
+            let requests = SerialRequests(handle: { await handler.handle($0) },
+                                          write: { FileHandle.standardOutput.write(Data(($0 + "\n").utf8)) })
+            while let line = readLine() { requests.receive(line) }
+            await requests.finish()
             await handler.closeBrowser()
             exit(0)
         }

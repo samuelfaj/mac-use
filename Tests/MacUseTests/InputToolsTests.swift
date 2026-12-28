@@ -197,7 +197,7 @@ final class InputToolsTests: XCTestCase {
 
     private func fakeEffects() -> InputToolsBackend.Effects {
         var effects = InputToolsBackend.Effects()
-        effects.windows = { [ComputerUseNativeWindow(target: self.target, bounds: CGRect(x: 100, y: 200, width: 300, height: 200))] }
+        effects.windows = { _ in [ComputerUseNativeWindow(target: self.target, bounds: CGRect(x: 100, y: 200, width: 300, height: 200))] }
         effects.activity = { _ in .none }
         effects.frontmost = { 99 }
         effects.scale = { _ in 2 }
@@ -209,6 +209,10 @@ final class InputToolsTests: XCTestCase {
         effects.insert = { _, _, _ in false }
         effects.settleWatcher = { _ in .immediate }
         effects.hiddenChromium = { _, _ in false }
+        effects.appWindows = { _ in [7: "Bench"] }
+        effects.readAsPicture = { _ in false }
+        effects.outcome = { _, settle, _ in ("next", UITreeRows.nothingChanged, settle) }
+        effects.picture = { _ in ([100, 80], .image(data: "QUJD", mimeType: "image/png")) }
         return effects
     }
 
@@ -258,6 +262,78 @@ final class InputToolsTests: XCTestCase {
         var answers = [true, false]
         XCTAssertEqual(NativeSettle.wait(now: { 0 }, waitForNotification: { _ in answers.removeFirst() }).reacted, true)
         XCTAssertEqual(NativeSettle.wait(now: { 0 }, waitForNotification: { _ in false }).reacted, false)
+    }
+
+    func testAnActionAnswersWithWhatItDidInTheFormTheCallerWorksIn() async throws {
+        // Every action was followed by a read to see what it did: a second round of the session's model.
+        func act(_ name: String, _ extra: [String: Any], pace: NativeSettle.Pace = .full, _ change: (inout InputToolsBackend.Effects) -> Void = { _ in }) async throws -> (object: [String: Any], image: String?) {
+            var effects = fakeEffects()
+            effects.axAction = { _, _, _ in true }
+            effects.post = { _, _, _ in }
+            effects.outcome = { _, settle, _ in ("next", "- [ax_9] AXStaticText = \"Saved\"", settle.seeingChange()) }
+            change(&effects)
+            let result = await NativeSettle.$pace.withValue(pace) { await InputToolsBackend(effects: effects).invoke(name: name, arguments: arguments(extra)) }
+            XCTAssertFalse(result.isError, result.content.first?.text ?? "")
+            return (try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(result.content.first?.text).utf8)) as? [String: Any]), result.content.first { $0.type == "image" }?.data)
+        }
+        let byID = try await act("click", ["element_id": "ax_1"])
+        XCTAssertEqual(byID.object["changes"] as? String, "- [ax_9] AXStaticText = \"Saved\"")
+        XCTAssertEqual(byID.object["state_token"] as? String, "next")
+        XCTAssertEqual(byID.object["effect"] as? String, "ui_changed", "a change in the window is a reaction even when the app announced nothing")
+        XCTAssertNil(byID.image)
+        // Pixels were read from an image, so the next ones are too.
+        let byPixel = try await act("click", ["x": 10, "y": 10])
+        XCTAssertEqual(byPixel.image, "QUJD")
+        XCTAssertEqual(byPixel.object["image_size"] as? [Int], [100, 80])
+        XCTAssertNil(byPixel.object["changes"])
+        let key = try await act("press_key", ["key": "return"]) { $0.readAsPicture = { _ in true } }
+        XCTAssertEqual(key.image, "QUJD")
+        let blind = try await act("click", ["x": 10, "y": 10]) { $0.picture = { _ in nil } }
+        XCTAssertNotNil(blind.object["changes"], "without a picture the rows still tell")
+        let asked = try await act("click", ["element_id": "ax_1", "observe": "screenshot"])
+        XCTAssertEqual(asked.image, "QUJD")
+        for (pace, observe) in [(.full, "none"), (.betweenSteps, "auto"), (.beforeRead, "auto")] as [(NativeSettle.Pace, String)] {
+            let quiet = try await act("click", ["element_id": "ax_1", "observe": observe], pace: pace) { $0.outcome = { _, _, _ in XCTFail("nobody looks at this one"); return nil } }
+            XCTAssertNil(quiet.object["changes"])
+        }
+        XCTAssertThrowsError(try InputToolsBackend.validate(name: "click", arguments: arguments(["element_id": "ax_1", "observe": "video"])))
+    }
+
+    func testAnActionNamesTheWindowItOpenedAndSaysWhenItClosedItsOwn() async throws {
+        // A new window is not in the tree of the old one, and "target_not_found" after pressing Close read as a failure.
+        func click(before: [UInt32: String]?, after: [UInt32: String]?) async throws -> [String: Any] {
+            var effects = fakeEffects()
+            var pressed = false
+            effects.axAction = { _, _, _ in pressed = true; return true }
+            effects.appWindows = { _ in pressed ? after : before }
+            let result = await InputToolsBackend(effects: effects).invoke(name: "click", arguments: arguments(["element_id": "ax_1"]))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(result.content.first?.text).utf8)) as? [String: Any])
+        }
+        let opened = try await click(before: [7: "Main"], after: [7: "Main", 9: "Settings"])
+        XCTAssertEqual((opened["windows_opened"] as? [[String: Any]])?.first?["target_window_id"] as? Int, 9)
+        XCTAssertNil(opened["window_closed"])
+        let closed = try await click(before: [7: "Main"], after: [:])
+        XCTAssertEqual(closed["window_closed"] as? Bool, true)
+        XCTAssertEqual(closed["effect"] as? String, "ui_changed")
+        for (before, after) in [(nil, [7: "Main"]), ([7: "Main"], nil)] as [([UInt32: String]?, [UInt32: String]?)] {
+            let unread = try await click(before: before, after: after)
+            XCTAssertNil(unread["windows_opened"], "a list that could not be read says nothing")
+            XCTAssertNil(unread["window_closed"])
+        }
+    }
+
+    func testChecksFindTextWhereverTheWindowShowsIt() {
+        let snapshot = InputSnapshot(windowExists: true, title: "Export — Movie", nodes: [
+            InputNode(id: "ax_0", role: "AXStaticText", value: "Rendering frame 12 of 40"), InputNode(id: "ax_1", role: "AXButton", label: "Cancel", description: "Stops the job")], focused: nil)
+        func result(_ expect: [String: Any], _ snapshot: InputSnapshot) -> String? { snapshot.evaluate(expect)["result"] as? String }
+        for shown in ["rendering", "nothing|FRAME 12", "movie", "stops the job"] { XCTAssertEqual(result(["text": shown], snapshot), "pass", shown) }
+        XCTAssertEqual(result(["text": "Finished"], snapshot), "fail")
+        XCTAssertEqual(result(["text_gone": "rendering"], snapshot), "fail")
+        XCTAssertEqual(result(["text_gone": "Finished"], snapshot), "pass")
+        var partial = snapshot
+        partial.complete = false
+        XCTAssertEqual(result(["text": "Finished"], partial), "unknown", "a list that was not read whole may hold it")
+        XCTAssertThrowsError(try InputToolsBackend.validate(name: "verify_state", arguments: arguments(["expect": ["text": " | "]])))
     }
 
     func testATargetThatBringsItselfForwardGivesTheFrontBack() async throws {

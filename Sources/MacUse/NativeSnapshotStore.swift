@@ -30,8 +30,17 @@ final class NativeSnapshotStore: @unchecked Sendable {
 
     private struct Snapshot {
         let digest: String
+        let tree: String
         let elements: [AXUIElement]
         let identities: [Identity]
+        /// Position in `elements` of the element shown as `ax_<n>`.
+        let positions: [Int: Int]
+    }
+
+    private struct Key: Hashable {
+        let element: AXUIElement
+        static func == (lhs: Key, rhs: Key) -> Bool { CFEqual(lhs.element, rhs.element) }
+        func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
     }
 
     private struct Window {
@@ -39,6 +48,11 @@ final class NativeSnapshotStore: @unchecked Sendable {
         var tokens: [String: String] = [:]
         var delivered: String?
         var screenshot: (image: [Int], window: CGSize)?
+        /// Whether the caller's latest read of this window was a screenshot; nil before any read.
+        var readAsPicture: Bool?
+        var numbers: [Key: Int] = [:]
+        var owners: [Int: Key] = [:]
+        var nextNumber = 0
     }
 
     private let lock = NSLock()
@@ -55,14 +69,41 @@ final class NativeSnapshotStore: @unchecked Sendable {
         while recency.count > Self.trackedWindows { windows.removeValue(forKey: recency.removeFirst()) }
     }
 
-    func publish(target: ComputerUseNativeHostTarget, tree: String, elements: [AXUIElement], identities: [Identity]) {
+    /// The `<n>` of `ax_<n>` for each element of a new read. An element keeps the number it was first
+    /// shown with: a caller holds ids from earlier reads and sends them with the token of the latest
+    /// result, so a number that moved to another control would press the wrong one.
+    func numbers(target: ComputerUseNativeHostTarget, elements: [AXUIElement]) -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        touch(target)
+        var window = windows[target] ?? Window()
+        var used = Set(elements.compactMap { window.numbers[Key(element: $0)] })
+        let result = elements.map { element -> Int in
+            let key = Key(element: element)
+            if let number = window.numbers[key] { return number }
+            while used.contains(window.nextNumber) { window.nextNumber = (window.nextNumber + 1) % NativeElementID.maximumNodes }
+            let number = window.nextNumber
+            if let gone = window.owners[number] { window.numbers[gone] = nil }
+            window.owners[number] = key
+            window.numbers[key] = number
+            used.insert(number)
+            window.nextNumber = (number + 1) % NativeElementID.maximumNodes
+            return number
+        }
+        windows[target] = window
+        return result
+    }
+
+    /// `numbers` are the ids the tree shows, from `numbers(target:elements:)`; their positions without it.
+    func publish(target: ComputerUseNativeHostTarget, tree: String, elements: [AXUIElement], identities: [Identity], numbers: [Int]? = nil) {
         let digest = Self.digest(tree)
+        let positions = Dictionary((numbers ?? Array(elements.indices)).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         lock.lock()
         defer { lock.unlock() }
         touch(target)
         var window = windows[target] ?? Window()
         window.snapshots.removeAll { $0.digest == digest }
-        window.snapshots.append(Snapshot(digest: digest, elements: elements, identities: identities))
+        window.snapshots.append(Snapshot(digest: digest, tree: tree, elements: elements, identities: identities, positions: positions))
         if window.snapshots.count > Self.snapshotsPerWindow { window.snapshots.removeFirst(window.snapshots.count - Self.snapshotsPerWindow) }
         let held = Set(window.snapshots.map(\.digest))
         window.tokens = window.tokens.filter { held.contains($0.value) }
@@ -82,7 +123,33 @@ final class NativeSnapshotStore: @unchecked Sendable {
     func deliver(token: String, target: ComputerUseNativeHostTarget) {
         lock.lock()
         defer { lock.unlock() }
-        if let digest = windows[target]?.tokens[token] { windows[target]?.delivered = digest }
+        guard let digest = windows[target]?.tokens[token] else { return }
+        windows[target]?.delivered = digest
+        windows[target]?.readAsPicture = false
+    }
+
+    /// The tree a state token was given for, or without one the tree the caller last received.
+    func tree(target: ComputerUseNativeHostTarget, token: String?) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let window = windows[target], let digest = token.map({ window.tokens[$0] }) ?? window.delivered else { return nil }
+        return window.snapshots.first { $0.digest == digest }?.tree
+    }
+
+    /// Elements of the tree a caller last received, by the `<n>` of `ax_<n>`.
+    func deliveredElements(target: ComputerUseNativeHostTarget) -> [Int: AXUIElement] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let window = windows[target], let digest = window.delivered,
+              let snapshot = window.snapshots.first(where: { $0.digest == digest }) else { return [:] }
+        return snapshot.positions.mapValues { snapshot.elements[$0] }
+    }
+
+    /// Whether the caller last read this window as a screenshot; nil when it has not read it.
+    func readAsPicture(target: ComputerUseNativeHostTarget) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return windows[target]?.readAsPicture
     }
 
     func resolve(target: ComputerUseNativeHostTarget, index: Int, token: String?,
@@ -92,8 +159,8 @@ final class NativeSnapshotStore: @unchecked Sendable {
         lock.unlock()
         guard let window, let digest = token.map({ window.tokens[$0] }) ?? window.delivered,
               let snapshot = window.snapshots.first(where: { $0.digest == digest }) else { return .unknown }
-        guard snapshot.elements.indices.contains(index) else { return .changed }
-        return identity(snapshot.elements[index]) == snapshot.identities[index] ? .found(snapshot.elements[index]) : .changed
+        guard let position = snapshot.positions[index] else { return .changed }
+        return identity(snapshot.elements[position]) == snapshot.identities[position] ? .found(snapshot.elements[position]) : .changed
     }
 
     func recordScreenshot(target: ComputerUseNativeHostTarget, imageSize: [Int], windowSize: CGSize) {
@@ -102,6 +169,7 @@ final class NativeSnapshotStore: @unchecked Sendable {
         touch(target)
         var window = windows[target] ?? Window()
         window.screenshot = (imageSize, windowSize)
+        window.readAsPicture = true
         windows[target] = window
     }
 

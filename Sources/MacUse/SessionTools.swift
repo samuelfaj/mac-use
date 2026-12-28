@@ -225,7 +225,10 @@ private actor SessionState {
         s.point = point; sessions[id] = s
         guard overlayEnabled else { return }
         if overlay == nil { overlay = await AgentCursorOverlay() }
-        await overlay?.move(session: id, point: point, theme: s.theme, color: s.color, duration: min(s.duration, distance / s.speed * 1000), hideAfter: s.hideAfter)
+        // The drawing is for the user to watch; the action must not wait for its animation.
+        let overlay = overlay, theme = s.theme, color = s.color, hideAfter = s.hideAfter
+        let duration = min(s.duration, distance / s.speed * 1000)
+        Task { await overlay?.move(session: id, point: point, theme: theme, color: color, duration: duration, hideAfter: hideAfter) }
     }
     private func redact(_ value: Any) -> Any {
         if let object = value as? [String: Any] {

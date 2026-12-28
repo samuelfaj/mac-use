@@ -42,7 +42,10 @@ private actor ExtensionsJev: JevTransport {
 private struct ExtensionsBrowser: ComputerUseToolBackend, @unchecked Sendable {
     let snapshot: [String: Any]
     func invoke(name: String, arguments: [String: Any]) async -> ComputerUseToolResult {
-        guard name == "browser_snapshot", arguments.isEmpty else {
+        // The caller gets advice and not the page. Read like any other look, what had changed on it and a tab that a
+        // script had opened counted as told, and nobody heard of them.
+        guard name == "browser_snapshot", arguments.keys.sorted() == ["deliver", "elements", "peek"],
+              arguments.values.allSatisfy({ $0 as? Bool == true }) else {
             return ComputerUseToolResult(text: "Unexpected browser call", isError: true)
         }
         return ComputerUseToolResult(text: String(decoding: try! JSONSerialization.data(withJSONObject: snapshot), as: UTF8.self))
@@ -74,10 +77,11 @@ final class JevExtensionsTests: XCTestCase {
         capture: @escaping @Sendable (ComputerUseNativeHostTarget) async -> (url: String?, skipReason: String?) = { _ in (nil, "no capture in tests") }
     ) -> InputToolsBackend {
         var effects = InputToolsBackend.Effects()
-        effects.windows = { [] }
+        effects.windows = { _ in [] }
         effects.snapshot = { _ in InputSnapshot(windowExists: true,
             title: "Editor hunter2 https://private.example person@example.com /Users/private/file token=hidden",
-            nodes: [InputNode(role: "AXStaticText", label: "Saved", value: "secret field value"),
+            nodes: [InputNode(role: "AXStaticText", label: "Saved", value: "Saved just now"),
+                    InputNode(role: "AXTextArea", value: "secret field value"),
                     InputNode(role: "AXTextField", label: "Password: hunter2", value: "hunter2"),
                     InputNode(role: "AXButton", label: "Send"),
                     InputNode(role: "AXButton", label: "https://private.example")], focused: nil) }
@@ -106,7 +110,8 @@ final class JevExtensionsTests: XCTestCase {
         for secret in ["secret field value", "hunter2", "private.example", "person@example.com", "/Users/private", "hidden", "Send"] {
             XCTAssertFalse(payload.contains(secret), secret)
         }
-        XCTAssertTrue(payload.contains("Saved"))
+        // What the window says decides most checks, and buttons do not say it; what is in its fields stays here.
+        XCTAssertTrue(payload.contains("Saved just now"))
         XCTAssertFalse(payload.contains("\"value\""))
     }
 
@@ -133,9 +138,9 @@ final class JevExtensionsTests: XCTestCase {
 
     func testSecureFieldKeepsVerificationTextOnly() async throws {
         var effects = InputToolsBackend.Effects()
-        effects.windows = { [] }
+        effects.windows = { _ in [] }
         effects.snapshot = { _ in InputSnapshot(windowExists: true, title: "Sign in",
-            nodes: [InputNode(role: "AXSecureTextField", label: "Password", value: "hunter2")], focused: nil) }
+            nodes: [InputNode(role: "AXTextField", label: "Password", value: "hunter2", subrole: "AXSecureTextField")], focused: nil) }
         effects.capture = { _ in XCTFail("A window with a secure field must not be captured"); return (nil, nil) }
         let transport = ExtensionsJev(probabilities: [0.5])
         let result = try object(await InputToolsBackend(effects: effects, transport: transport, jevAvailable: { true })
@@ -203,6 +208,13 @@ final class JevExtensionsTests: XCTestCase {
         XCTAssertEqual(unauthorized.operation, "BLOCKED")
     }
 
+    func testAButtonWithOnlyAnIconIsACandidateByTheNameOfItsIcon() throws {
+        // It had no label, so the advice never mentioned it and said that nothing on the page could be done.
+        let page: [String: Any] = ["elements": [["ref": "a.1", "role": "button", "type": "button", "name": "", "hint": "icon-eye"], ["ref": "a.2", "role": "button", "type": "button", "name": "", "hint": "icon-trash"]]]
+        let candidates = try JevDecision(transport: ExtensionsJev()).localBrowserFallback(snapshot: page)["candidates"] as? [[String: String]]
+        XCTAssertEqual(candidates?.map { $0["label"] }, ["icon-eye"], "and a trash can is still a risk")
+    }
+
     func testBrowserFallbackWithholdsRiskAndKeepsRefs() throws {
         let decision = JevDecision(transport: ExtensionsJev())
         let fallback = try decision.localBrowserFallback(snapshot: snapshot)
@@ -212,7 +224,7 @@ final class JevExtensionsTests: XCTestCase {
         XCTAssertEqual(candidates.first?["action"], "click")
         let allowed = try decision.localBrowserFallback(snapshot: snapshot, allowedRisks: [.send])
         XCTAssertEqual((allowed["candidates"] as? [[String: String]])?.count, 2)
-        XCTAssertThrowsError(try decision.localBrowserFallback(snapshot: ["elements": []]))
+        XCTAssertThrowsError(try decision.localBrowserFallback(snapshot: ["rows": "[a.0] button \"Go\""]))
     }
 
     func testMCPBrowserModeUsesOwnedSnapshotWithoutNativeTarget() async throws {
@@ -232,7 +244,7 @@ final class JevExtensionsTests: XCTestCase {
             let text = try XCTUnwrap(content.first?["text"] as? String)
             let proposal = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
             XCTAssertEqual(proposal["operation"] as? String, available ? "browser_act" : "DEFER_TO_LLM")
-            XCTAssertEqual(proposal["state_token"] as? String, "owned-state")
+            XCTAssertEqual(proposal["ref"] as? String, available ? "owned.0" : nil)
             let requests = await transport.captured()
             XCTAssertEqual(requests.count, available ? 1 : 0)
         }

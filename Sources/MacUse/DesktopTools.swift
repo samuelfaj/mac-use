@@ -30,7 +30,7 @@ public final class DesktopToolsBackend: ComputerUseToolBackend, @unchecked Senda
     public static func description(for name: String) -> String? {
         switch name {
         case "list_apps": return "List running and installed applications, including PID, bundle identity and active state."
-        case "launch_app": return "Launch an application in background by bundle_id or name, restoring prior focus if needed."
+        case "launch_app": return "Launch an application in background by bundle_id or name, restoring prior focus if needed. Waits up to 3 s for its first window and returns the windows."
         case "kill_app": return "Force terminate an application by PID, with SIGKILL fallback."
         case "bring_to_front": return "Activate an application and optionally raise its exact window. Leaves it frontmost."
         case "get_accessibility_tree": return "Describe regular running applications and on-screen windows with bounds and front-to-back z-order."
@@ -282,7 +282,14 @@ public final class DesktopToolsBackend: ComputerUseToolBackend, @unchecked Senda
         else { app = try await workspace.open(urls, withApplicationAt: url, configuration: configuration) }
         if workspace.frontmostApplication?.processIdentifier == app.processIdentifier, let previous, previous.processIdentifier != app.processIdentifier { _ = previous.activate(options: []) }
         var object = Self.appObject(app)
-        object["windows"] = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil, pid: app.processIdentifier).map { ["window_id": $0.target.windowID, "title": $0.title, "bounds": Self.rect($0.bounds)] as [String: Any] }
+        // The first window appears after the launch call returns; without it the caller had to ask again.
+        let deadline = Date().addingTimeInterval(3)
+        var windows = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil, pid: app.processIdentifier)
+        while app.activationPolicy == .regular, !windows.contains(where: \.isOnScreen), Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            windows = ComputerUseNativeHostBackend.NativePlatform.listWindows(bundleID: nil, pid: app.processIdentifier)
+        }
+        object["windows"] = windows.map { ["window_id": $0.target.windowID, "title": $0.title, "bounds": Self.rect($0.bounds)] as [String: Any] }
         return Self.result(object)
     }
 

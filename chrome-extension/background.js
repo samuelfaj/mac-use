@@ -1,7 +1,7 @@
 const hostName = 'io.macuse.computer_use';
 // What this file implements, reported by browser_status. Chrome keeps the manifest it first read
 // when an extension is re-enabled rather than reloaded, so the manifest version can lag the code.
-export const extensionVersion = '1.5.0';
+export const extensionVersion = '1.6.0';
 const sessions = new Map();
 let creatingTab = false;
 const activatedDuringCreation = new Set();
@@ -21,13 +21,26 @@ function within(promise, ms) {
 // Closing is browser-side work, but nothing may hold the request queue, so it is bounded too.
 const release = session => within(handleRequest({operation: 'browser_close', session}).catch(() => {}), 5000);
 
-// Runs in this extension's isolated world, without changing page attributes
-// or exposing references to page scripts. The page cannot tell whether the user
+// Runs in this extension's isolated world, without exposing references to page scripts. The only
+// attribute it changes is the target of a link or form that would open another tab. The page cannot tell whether the user
 // is looking at it (keepAwake makes it report "visible"), so the service worker
 // checks tab selection before and after every call.
-export function pageOperation(operation, args) {
+//
+// The page is read as rows in document order: text as it is, controls as `[ref] role "name" = "value"`.
+// A control keeps its ref while its document lives, so a reply only has to carry the rows that changed.
+export function pageOperation(operation, args = {}) {
   // executeScript drops thrown messages; with reportErrors the reason is returned instead.
   try {
+    const selector = 'a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable],[aria-live]';
+    const refs = globalThis.__macUseSnapshot ??= new Map();
+    // Not crypto.randomUUID: a page over plain http has none.
+    const page = globalThis.__macUsePage ??= {prefix: Math.random().toString(16).slice(2, 6).padEnd(4, '0'), next: 0, ids: new WeakMap()};
+    // The characters of icon fonts and zero-width spaces look like a name and say nothing.
+    const clean = value => String(value ?? '').replace(/[\s\u200b\ue000-\uf8ff]+/g, ' ').trim();
+    const cut = (value, length) => value.length > length ? `${value.slice(0, length)}…` : value;
+    // A long text with its length and its end, or what is typed into it would not show.
+    const abridged = (text, length) => text.length > length + 40 ? `${text.slice(0, length)}… (${text.length} characters) …${text.slice(-40)}` : text;
+    const optionText = option => clean(option.text).slice(0, 200);
     const elementVisible = element => {
       const rect = element.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return false;
@@ -37,40 +50,183 @@ export function pageOperation(operation, args) {
       }
       return true;
     };
-    const elementCovered = element => {
-      const rect = element.getBoundingClientRect();
-      const top = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      if (!top || top === element || element.contains(top)) return false;
-      // A shadow host is how elementFromPoint reports its own shadow content.
-      return element.getRootNode?.().host !== top;
-    };
     // Styled switches and checkboxes hide the real input and draw its label instead.
-    const shown = element => (!elementVisible(element) && ['checkbox', 'radio'].includes(element.type)
+    const shown = element => (['checkbox', 'radio'].includes(element.type) && !elementVisible(element)
       && Array.from(element.labels || []).find(elementVisible)) || element;
+    // Whether `node` is inside `element`, through shadow roots and slots.
+    const within = (node, element) => {
+      for (let current = node; current; current = current.assignedSlot || current.parentNode || current.host) if (current === element) return true;
+      return false;
+    };
+    // The element in front of `element` at a point, if a click there would not reach it. A document
+    // answers with the shadow host for everything inside it, so each shadow root is asked in turn.
+    const coveringAt = (element, x, y) => {
+      let top = document.elementFromPoint?.(x, y);
+      for (let inner; top?.shadowRoot && (inner = top.shadowRoot.elementFromPoint(x, y)) && inner !== top;) top = inner;
+      const reached = !top || within(top, element) || within(top, element.control) || Array.from(element.labels || []).some(label => within(top, label))
+        // A closed shadow root only ever answers with its host.
+        || (!top.shadowRoot && within(element, top) && element.getRootNode?.() !== top.getRootNode?.());
+      return reached ? undefined : top;
+    };
+    const covering = element => {
+      const rect = element.getBoundingClientRect();
+      return coveringAt(element, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    };
     const liveRegion = element => ['status', 'alert'].includes(element.getAttribute('role')) || element.getAttribute('aria-live') !== null;
+    const ownName = element => {
+      const by = (element.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => id && document.getElementById?.(id)?.innerText).filter(Boolean).join(' ');
+      return clean(element.getAttribute('aria-label')) || clean(by);
+    };
+    const nameOf = element => {
+      if (element.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(element.type)) return clean(element.value) || element.type;
+      const label = element.labels?.[0];
+      // A label that wraps its field also holds the text of the field's options.
+      const around = label && (clean(Array.from(label.childNodes || []).filter(node => !node.contains?.(element)).map(node => node.textContent).join(' ')) || clean(label.innerText));
+      const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable;
+      return ownName(element) || around || (field ? '' : clean(element.innerText))
+        || clean(element.getAttribute('placeholder') || element.getAttribute('title') || element.querySelector?.('img[alt]')?.alt || element.getAttribute('name'));
+    };
+    const valueOf = element => {
+      if (['checkbox', 'radio', 'password', 'submit', 'button', 'reset'].includes(element.type)) return '';
+      if (element.tagName === 'SELECT') return clean(element.options[element.selectedIndex]?.text);
+      if (element.isContentEditable) return clean(element.innerText);
+      return ['INPUT', 'TEXTAREA'].includes(element.tagName) ? String(element.value ?? '') : '';
+    };
+    // The state of a box, a switch or a radio button as "true", "false" or "mixed"; null for anything else.
+    const checkedOf = element => ['checkbox', 'radio'].includes(element.type)
+      ? (element.indeterminate ? 'mixed' : String(Boolean(element.checked))) : element.getAttribute('aria-checked');
     const elementSignature = element => ({
       role: element.getAttribute('role') || element.tagName.toLowerCase(),
-      name: (element.getAttribute('aria-label') || element.labels?.[0]?.innerText || element.innerText || element.getAttribute('name') || '').trim().slice(0, 500),
+      name: nameOf(element).slice(0, 500),
       type: element.type || '',
       disabled: Boolean(element.disabled || element.getAttribute('aria-disabled') === 'true'),
       readOnly: Boolean(element.readOnly),
+      checked: Boolean(element.checked),
       href: element.getAttribute('href') || '',
-      value: element.type === 'password' ? '' : String(element.value ?? '').slice(0, 1000)
+      value: abridged(valueOf(element), 1000)
     });
-    if (operation === 'browser_act') {
-      const snapshot = globalThis.__macUseSnapshot;
-      const entry = snapshot?.get(args.ref);
-      const element = entry?.element;
-      if (args.action !== 'scroll' || args.ref) {
-        if (!entry || !element?.isConnected || !elementVisible(shown(element))
-            || JSON.stringify(elementSignature(element)) !== JSON.stringify(entry.signature)) {
-          throw new Error('stale_reference: take a new browser_snapshot.');
+    const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+    // A control without a name is told apart by its icon and by what its author called it.
+    const hintOf = element => {
+      const icon = element.querySelector?.('use') || element.querySelector?.('i[class],svg[class]');
+      return cut(clean([icon && (icon.getAttribute('href') || icon.getAttribute('xlink:href') || icon.getAttribute('class')),
+        element.getAttribute('data-testid') || element.id || element.getAttribute('class')].filter(Boolean).join(' ')), 60);
+    };
+    const describe = (element, signature = elementSignature(element), brief = false) => {
+      const {tagName: tag, type} = element;
+      const role = element.getAttribute('role') || {A: 'link', TEXTAREA: 'textbox'}[tag]
+        || (tag !== 'INPUT' ? tag.toLowerCase() : ['checkbox', 'radio', 'file', 'range', 'submit', 'button', 'reset', 'password', 'date', 'number'].includes(type) ? type : 'textbox');
+      const state = (key, on, off) => ({true: on, false: off})[element.getAttribute(`aria-${key}`)];
+      const name = brief ? ownName(element) || cut(signature.name, 80) : cut(signature.name, 160);
+      const hint = !name && hintOf(element);
+      return [role, name && `"${name}"`, hint && `(unlabelled: ${hint})`, signature.value && `= "${abridged(valueOf(element), 200)}"`,
+        // A password is never shown, but without a sign of it a filled field looks as if it still had to be.
+        type === 'password' && element.value && 'filled',
+        {true: 'checked', false: 'unchecked', mixed: 'partly checked'}[checkedOf(element)],
+        state('expanded', 'expanded', 'collapsed'), state('selected', 'selected'), state('pressed', 'pressed', 'not pressed'),
+        element.getAttribute('aria-current') && element.getAttribute('aria-current') !== 'false' && 'current',
+        signature.disabled && 'disabled', signature.readOnly && 'read-only',
+        tag === 'SELECT' && `options: ${Array.from(element.options).slice(0, 20).map(option => cut(clean(option.text), 40)).join(' | ')}${element.options.length > 20 ? ' | …' : ''}`,
+      ].filter(Boolean).join(' ');
+    };
+    const read = () => {
+      const lines = [];
+      const ignored = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'title', 'desc', 'defs', 'style', 'script']);
+      let text = '', visited = 0;
+      const flush = (prefix = '') => { const row = clean(text).replace(/( ?\|)+$/, ''); text = ''; if (row) lines.push({row: prefix + abridged(row, 2000)}); };
+      const visit = (node, parent) => {
+        if (node.nodeType === 3) { if (parent.seen && !parent.muted) text += node.data; return; }
+        if (node.nodeType !== 1 || ignored.has(node.tagName) || ++visited > 20000) return;
+        if (node.tagName === 'BR') { flush(); return; }
+        const style = getComputedStyle(node);
+        const standIn = node.type === 'file' || shown(node) !== node;
+        if ((style.display === 'none' || Number(style.opacity) === 0) && !standIn) return;
+        const seen = style.visibility === 'visible', pointer = style.cursor === 'pointer';
+        const block = !/^(inline|contents|table-cell)/.test(style.display);
+        if (block) flush(); else if (style.display === 'table-cell' && clean(text)) text += ' | ';
+        const rect = node.getBoundingClientRect();
+        // Pages also put click handlers on plain elements; the pointer cursor, which children inherit, gives them away.
+        const clickable = pointer && !parent.pointer && !parent.control;
+        const listed = (node.matches(selector) || clickable) && (standIn || (seen && rect.width > 0 && rect.height > 0));
+        if (listed) {
+          const holds = !standIn && Boolean(node.shadowRoot || node.querySelector?.(selector));
+          // A container is a row only when it can be used itself or says what it is.
+          if (!holds || node.tabIndex >= 0 || clickable || liveRegion(node) || ownName(node) || ['dialog', 'alertdialog'].includes(node.getAttribute('role'))) {
+            flush();
+            const signature = elementSignature(node);
+            lines.push({element: node, signature, brief: holds});
+            if (!holds && signature.name.length <= 160) return;
+          }
         }
+        if (node.tagName === 'IFRAME') { flush(); if (seen && rect.width > 1) lines.push({row: `iframe "${cut(node.title || node.src, 120)}" (its content is not read)`}); return; }
+        const inner = {seen, pointer, control: listed || parent.control, muted: parent.muted || (node.tagName === 'LABEL' && Boolean(node.control))};
+        const children = node.shadowRoot ? node.shadowRoot.childNodes : node.tagName === 'SLOT' && node.assignedNodes().length ? node.assignedNodes() : node.childNodes;
+        for (const child of children || []) visit(child, inner);
+        if (block) flush(/^H[1-6]$/.test(node.tagName) ? `${'#'.repeat(node.tagName[1])} ` : '');
+      };
+      // An SVG or XML document has no body.
+      const root = document.body || document.documentElement;
+      if (root) visit(root, {});
+      flush();
+      for (const line of lines) {
+        if (!line.element) continue;
+        line.ref = page.ids.get(line.element);
+        if (!line.ref) page.ids.set(line.element, line.ref = `${page.prefix}.${page.next++}`);
+        const top = covering(shown(line.element));
+        line.hint = line.signature.name ? '' : hintOf(line.element);
+        line.row = `[${line.ref}] ${describe(line.element, line.signature, line.brief)}`;
+        line.covered = Boolean(top);
       }
+      if (visited > 20000) lines.push({row: '… the page has more than 20000 elements; the rest was not read'});
+      if (refs.size > 5000) for (const [ref, entry] of refs) if (!entry.element.isConnected) refs.delete(ref);
+      return lines;
+    };
+    const deliver = line => refs.set(line.ref, {element: line.element, signature: line.signature});
+    const around = element => cut(clean(element.closest?.('tr,li,[role=row],[role=listitem],article,fieldset,section')?.innerText), 80);
+    const find = ref => {
+      const entry = refs.get(ref);
+      if (!entry?.element.isConnected) {
+        // The page may have drawn the same control again, or an equal one that belongs to something
+        // else; only the caller can tell, so it is named and not taken.
+        const alike = entry ? read().filter(line => line.element && same(line.signature, entry.signature)).slice(0, 3) : [];
+        alike.forEach(deliver);
+        throw new Error(`stale_reference: that control is no longer on the page. ${alike.length
+          ? `An equal one is there now: ${alike.map(line => line.row + (around(line.element) && ` in "${around(line.element)}"`)).join('; ')}.` : 'Take a new browser_snapshot.'}`);
+      }
+      if (entry.element.type !== 'file' && !elementVisible(shown(entry.element))) throw new Error('stale_reference: that control is no longer visible. Take a new browser_snapshot.');
+      const now = elementSignature(entry.element);
+      if (!same(now, entry.signature)) {
+        entry.signature = now;
+        throw new Error(`stale_reference: ${ref} changed and is now ${describe(entry.element, now)}. Use it again only if that is the control you mean.`);
+      }
+      return entry.element;
+    };
+    const cover = top => {
+      const dialogs = 'dialog,[role=dialog],[role=alertdialog]';
+      const dialog = top.closest?.(dialogs) || top.querySelector?.(dialogs) || top;
+      return new Error(`element is covered by ${describe(dialog, elementSignature(dialog), true)}`);
+    };
+    // Chrome shows a tab that a page opens to the user, and this session would stay behind on the old page.
+    const stayHere = element => {
+      const opensTab = target => target && !/^_(self|parent|top)$/i.test(target) && !Array.from(document.querySelectorAll('iframe,frame')).some(frame => frame.name === target);
+      for (const [node, name] of [[element.closest?.('a[href],area[href]'), 'target'], [element.form, 'target'], [element, 'formtarget']]) {
+        if (node && opensTab(node.getAttribute(name) ?? (name === 'target' ? document.querySelector('base[target]')?.target : ''))) node.setAttribute(name, '_self');
+      }
+    };
+    Object.assign(page, {find, shown, coveringAt, cover, stayHere});
+    if (operation === 'browser_act') {
+      const element = args.ref ? find(args.ref) : undefined;
+      if (args.action !== 'scroll' && !element) throw new Error('stale_reference: take a new browser_snapshot.');
       if (element && (element.disabled || element.getAttribute('aria-disabled') === 'true')) {
         throw new Error('The element is disabled.');
       }
-      if (element && args.action !== 'scroll' && elementCovered(shown(element))) throw new Error('element is covered');
+      if (element && args.action !== 'scroll' && covering(shown(element))) {
+        // A bar that stays at the edge of the window only covers what is scrolled under it.
+        shown(element).scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+        const top = covering(shown(element));
+        if (top) throw cover(top);
+      }
+      if (element && args.action !== 'scroll') stayHere(element);
       switch (args.action) {
         case 'click':
           element.click();
@@ -81,8 +237,9 @@ export function pageOperation(operation, args) {
           element.focus({preventScroll: true});
           if (element.tagName === 'SELECT') {
             if (args.action !== 'fill') throw new Error('Use fill to choose an option of a select.');
-            const option = Array.from(element.options).find(item => item.value === text)
-              || Array.from(element.options).find(item => item.text.trim() === text.trim());
+            // By what the page shows: in a list whose values count from 0, "4" is the value of the option "5".
+            const option = Array.from(element.options).find(item => optionText(item) === optionText({text}))
+              || Array.from(element.options).find(item => item.value === text);
             if (!option || option.disabled) throw new Error('No enabled option matches the given value or text.');
             element.selectedIndex = option.index;
           } else if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) {
@@ -106,94 +263,168 @@ export function pageOperation(operation, args) {
         default:
           throw new Error('Unsupported browser action.');
       }
+      return {acted: true};
     }
-    const token = crypto.randomUUID();
-    const refs = new Map();
-    let extraLive = 0;
-    // A query narrows the snapshot before the cap, so a control past the first 200 can be found.
-    const needles = String(args?.query ?? '').toLowerCase().split('|').map(part => part.trim()).filter(Boolean);
-    const wanted = element => {
-      if (!needles.length) return true;
-      const {role, name, value} = elementSignature(element);
-      const haystack = `${role}\n${name}\n${value}`.toLowerCase();
-      return needles.some(needle => haystack.includes(needle));
+    const lines = read();
+    const key = line => line.element ? `${line.row}\n${JSON.stringify(line.signature)}` : line.row;
+    const refOf = row => row.match(/^\[([^\]]+)\]/)?.[1];
+    const before = page.rows;
+    const needles = String(args.query ?? '').toLowerCase().split('|').map(part => part.trim()).filter(Boolean);
+    const partial = needles.length > 0 || Boolean(args.changes && before);
+    const tally = rows => rows.reduce((times, row) => times.set(row, (times.get(row) || 0) + 1), new Map());
+    let picked = lines, gone = 0, sorted = false;
+    if (needles.length) {
+      picked = lines.filter(line => needles.some(needle => `${line.row}\n${line.signature?.value ?? ''}\n${line.signature?.href ?? ''}`.toLowerCase().includes(needle)));
+    } else if (partial) {
+      const known = tally(before);
+      picked = lines.filter(line => { const count = known.get(key(line)); if (count) known.set(key(line), count - 1); return !count; });
+      // A control that is still there with a new state is in the list, not gone.
+      const still = new Set(picked.map(line => line.ref).filter(Boolean));
+      for (const [row, count] of known) if (!still.has(refOf(row))) gone += count;
+      // A sorted table has the rows it had. What only a search has shown is in `before` without its place, so the last
+      // whole read is what counts.
+      const was = page.order ?? [], now = lines.map(key), [earlier, later] = [was, now].map(tally);
+      const stayed = rows => rows.filter(row => earlier.get(row) === later.get(row)).join('\n');
+      sorted = stayed(was) !== stayed(now);
+    }
+    // Equal controls are told apart by the text of the largest part of the page that holds only one of
+    // them: its table row, its list item, its card.
+    const twins = new Map();
+    const above = element => element.parentElement || element.getRootNode?.().host;
+    const kindOf = ({signature, hint}) => `${signature.role}\n${signature.name}\n${hint}`;
+    for (const line of picked) {
+      if (!line.element) continue;
+      const kind = kindOf(line), holders = twins.get(kind) || new Map();
+      for (let holder = line.element; holder; holder = above(holder)) holders.set(holder, (holders.get(holder) || 0) + 1);
+      twins.set(kind, holders);
+    }
+    const placeOf = line => {
+      const {element} = line, holders = twins.get(kindOf(line));
+      let holder = element;
+      while (holders.get(above(holder)) === 1) holder = above(holder);
+      return holder === element || !above(holder) ? '' : cut(clean(holder.innerText), 100);
     };
-    const elements = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role],[tabindex],[contenteditable],[aria-live]'))
-      .filter(element => elementVisible(shown(element)) && wanted(element))
-      .filter((element, index) => index < 200 || (liveRegion(element) && ++extraLive <= 20)).map((element, index) => {
-        const ref = `${token}.${index}`;
-        const signature = elementSignature(element);
-        refs.set(ref, {element, signature});
-        const item = {ref, role: signature.role, name: signature.name, value: signature.value};
-        if (element.tagName === 'SELECT') {
-          item.options = Array.from(element.options).slice(0, 50).map(option => ({value: option.value, text: option.text.trim()}));
-          item.selected = element.value;
-        }
-        if (elementCovered(shown(element))) item.covered = true;
-        if (liveRegion(element)) {
-          const rect = element.getBoundingClientRect();
-          if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= globalThis.innerHeight || rect.left >= globalThis.innerWidth) item.offscreen = true;
-        }
-        return item;
-      });
-    globalThis.__macUseSnapshot = refs;
-    // The page text is the bulk of a snapshot; a caller that asked for specific controls does not need it.
+    const rows = [], elements = [], linked = new Set();
+    let optionRoom = 100000;
+    const textOf = line => {
+      let {row} = line;
+      if (line.covered) row += ' covered';
+      if (!partial || !line.element) return row;
+      // Out of its place in the page, a row has to say which of several equal controls it is, and where a link goes.
+      const place = placeOf(line);
+      if (place) row += ` in "${place}"`;
+      return needles.length && line.signature.href ? `${row} -> ${cut(line.element.href || line.signature.href, 300)}` : row;
+    };
+    // What does not fit is left out before the last quarter: a dialog or a message is often the last thing in a page.
+    const texts = picked.map(textOf), order = [...texts.keys()], fitting = new Set();
+    let room = args.limit ?? 20000;
+    const fit = (indices, rest) => {
+      for (const index of indices) {
+        if (room <= rest || fitting.has(index) || texts[index].length >= room) return;
+        room -= texts[index].length + 1;
+        fitting.add(index);
+      }
+    };
+    fit([...order].reverse(), room * 3 / 4);
+    fit(order, 0);
+    // A look the caller is not shown must not count as read, and a query shows only its matches: what
+    // else changed since the last full reply still has to come with the next one.
+    if (!args.peek && needles.length && before) {
+      const seen = picked.filter((line, index) => fitting.has(index));
+      const replaced = new Set(seen.map(line => line.ref).filter(Boolean));
+      const keys = new Set(before);
+      page.rows = [...before.filter(row => !replaced.has(refOf(row))), ...seen.filter(line => line.ref || !keys.has(line.row)).map(key)];
+    } else if (!args.peek) {
+      const missed = partial ? new Set(picked.filter((line, index) => !fitting.has(index))) : new Set();
+      page.order = lines.map(key);
+      page.rows = page.order.filter((row, index) => !missed.has(lines[index]));
+    }
+    for (const index of order) {
+      if (!fitting.has(index)) {
+        if (index === 0 || fitting.has(index - 1)) rows.push(`… ${picked.length - fitting.size} more rows: pass query to find something in them`);
+        continue;
+      }
+      const line = picked[index];
+      rows.push(texts[index]);
+      if (!line.element) continue;
+      if (!args.peek || args.deliver) deliver(line);
+      if (!args.elements) continue;
+      const {element, signature} = line;
+      // Links with one name and one target are one choice; as several they share its probability.
+      const link = signature.href && `${signature.name}\n${element.href}`;
+      if (linked.has(link)) continue;
+      if (link) linked.add(link);
+      const item = {ref: line.ref, role: signature.role, name: signature.name, value: signature.value, type: signature.type};
+      for (const flag of ['checked', 'disabled', 'readOnly']) if (signature[flag]) item[flag] = true;
+      if (['true', 'false'].includes(checkedOf(element))) item.on = checkedOf(element) === 'true';
+      if (line.hint) item.hint = line.hint;
+      const place = placeOf(line);
+      if (place) item.place = place;
+      if (element.tagName === 'SELECT' && optionRoom > 0) {
+        item.options = Array.from(element.options).slice(0, 250).map(option => ({text: optionText(option)}));
+        for (const {text} of item.options) optionRoom -= text.length + 12;
+      }
+      if (line.covered) item.covered = true;
+      if (liveRegion(element)) {
+        const rect = element.getBoundingClientRect();
+        if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= globalThis.innerHeight || rect.left >= globalThis.innerWidth) item.offscreen = true;
+      }
+      elements.push(item);
+    }
+    if (gone) rows.push(`${gone} earlier row(s) gone`);
+    // An overlay covers and frees everything behind it, so that is one line and not a row for each.
+    const freed = partial && !needles.length ? lines.filter(line => !line.covered && page.covered?.has(line.ref)).map(line => line.ref) : [];
+    if (freed.length) rows.push(`no longer covered: ${freed.slice(0, 10).join(', ')}${freed.length > 10 ? ` and ${freed.length - 10} more` : ''}`);
+    if (!args.peek) page.covered = new Set(lines.filter(line => line.covered).map(line => line.ref));
+    if (sorted) rows.push('the rows that stayed are in another order: take a browser_snapshot to see it');
+    if (!rows.length) rows.push(needles.length ? 'no row matches the query' : partial ? 'nothing on the page changed' : 'the page shows nothing');
+    if (performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd === 0) rows.push('… the page is still being built: wait_for with stable: true returns when it is there');
     return {url: location.href, title: document.title, ready: document.readyState === 'complete',
-      ...(needles.length ? {} : {text: (document.body?.innerText || '').slice(0, 16000)}), elements};
+      [partial && !needles.length ? 'changes' : 'rows']: rows.join('\n'), ...(needles.length ? {matches: picked.length} : {}), ...(args.elements ? {elements} : {})};
   } catch (error) {
-    if (args?.reportErrors) return {error: String(error?.message || error)};
+    if (args.reportErrors) return {error: String(error?.message || error)};
     throw error;
   }
 }
 
-// Runs in the page's MAIN world, the only world that sees the page's fetch/XHR.
-// Counts requests started after this call; older ones (polling, streams) are ignored.
+// Notes from here on when the page last changed. Typing, ticking and scrolling change no node.
 export function settleBegin() {
-  const g = globalThis;
-  if (!g.__macUseNet) {
-    const net = {seq: 0, marker: 0, open: new Set(), lastMutation: 0, observer: undefined};
-    const track = () => {
-      const id = ++net.seq;
-      net.open.add(id);
-      return () => net.open.delete(id);
-    };
-    const nativeFetch = g.fetch;
-    if (typeof nativeFetch === 'function') {
-      g.fetch = function (...fetchArgs) {
-        const done = track();
-        let promise;
-        try { promise = nativeFetch.apply(this, fetchArgs); } catch (error) { done(); throw error; }
-        promise.then(done, done);
-        return promise;
-      };
-    }
-    const nativeSend = g.XMLHttpRequest?.prototype?.send;
-    if (nativeSend) {
-      g.XMLHttpRequest.prototype.send = function (...sendArgs) {
-        const done = track();
-        this.addEventListener('loadend', done, {once: true});
-        try { return nativeSend.apply(this, sendArgs); } catch (error) { done(); throw error; }
-      };
-    }
-    g.__macUseNet = net;
-  }
-  const net = g.__macUseNet;
-  net.marker = net.seq;
-  net.lastMutation = performance.now();
-  net.observer?.disconnect();
-  net.observer = new MutationObserver(() => { net.lastMutation = performance.now(); });
-  net.observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+  const watch = globalThis.__macUseWatch ??= {};
+  watch.began = watch.last = performance.now();
+  watch.note ??= () => { watch.last = performance.now(); };
+  watch.observer?.disconnect();
+  watch.observer = new MutationObserver(watch.note);
+  watch.observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+  for (const type of ['input', 'change', 'scroll']) document.addEventListener(type, watch.note, true);
 }
 
 export function settlePoll() {
-  const net = globalThis.__macUseNet;
-  if (!net) return {pending: 0, idle: 1e9};
-  let pending = 0;
-  for (const id of net.open) if (id > net.marker) pending++;
-  return {pending, idle: performance.now() - net.lastMutation};
+  const watch = globalThis.__macUseWatch;
+  // A document that arrived after settleBegin has no notes.
+  return watch ? {idle: performance.now() - watch.last, touched: watch.last > watch.began} : {arrived: true};
 }
 
-const settleLimits = {pollMs: 50, quietMs: 150, idleCapMs: 2000, pendingCapMs: 10000};
+// The part of an address that belongs to one owner: example.com, example.com.br.
+export function siteOf(url) {
+  const parts = new URL(url).hostname.split('.');
+  return parts.slice(/^(com?|net|org|gov|edu|ac)$/.test(parts.at(-2)) && parts.at(-1).length === 2 ? -3 : -2).join('.');
+}
+
+// Requests the page sent since `mark` and still waits for, all of them or those to one site. An answer that
+// keeps streaming counts for a second.
+export function pendingRequests(open, mark, now = Date.now(), site) {
+  let count = 0;
+  for (const {sent, answered, url} of open?.values() ?? []) if (sent >= mark && !(now - answered > 1000) && (!site || siteOf(url) === site)) count++;
+  return count;
+}
+
+// A request still open while the page has been still for `stillMs` is a poll or a stream, not the answer to the action.
+// `answerMs` is how long a page that has not changed at all is given: some answer a click by a timer.
+const settleLimits = {pollMs: 50, quietMs: 150, answerMs: 500, idleCapMs: 2000, stillMs: 3000, pendingCapMs: 10000};
+// Fields that search while the user types wait about 300 ms before they ask.
+const typingLimits = {...settleLimits, quietMs: 350};
+// `quick` is for a caller that already knows its next step and only needs this one to have landed.
+const limitsFor = (args, typing) => args.quick ? {...settleLimits, pollMs: 20, quietMs: 40} : typing ? typingLimits : settleLimits;
 
 // Polled from the service worker because timers in a background tab are throttled.
 export async function settle(session, limits = settleLimits, ctx) {
@@ -204,17 +435,76 @@ export async function settle(session, limits = settleLimits, ctx) {
     const tab = await ownedTab(session, ctx);
     let poll;
     try {
-      [{result: poll}] = await executePageScript({target: {tabId: tab.id}, world: 'MAIN', func: settlePoll}, ctx);
+      [{result: poll}] = await executePageScript({target: {tabId: tab.id}, func: settlePoll}, ctx);
     } catch {
-      poll = {pending: 1, idle: 0};
+      poll = {idle: 0};
+    }
+    if (poll?.arrived) {
+      await loaded(session, ctx);
+      return {settle_ms: Date.now() - start, settled: true};
     }
     const now = Date.now();
-    const pending = (poll?.pending ?? 0) + (tab.status === 'loading' ? 1 : 0);
+    // A page that was still loading its advertisements before the action says nothing about the action by it.
+    const loading = tab.status === 'loading' && !limits.wasLoading;
+    const pending = pendingRequests(debuggerTabs.get(tab.id)?.open, limits.mark ?? start) + (loading ? 1 : 0);
+    const idle = poll?.idle ?? 1e9;
     if (pending > 0) lastPending = now;
-    if (pending === 0 && (poll?.idle ?? 1e9) >= limits.quietMs) return {settle_ms: now - start, settled: true};
-    if (now - start >= limits.pendingCapMs || (pending === 0 && now - lastPending >= limits.idleCapMs)) {
+    if (pending === 0 && idle >= limits.quietMs && (poll?.touched !== false || now - start >= (limits.answerMs ?? 0))) {
+      return {settle_ms: now - start, settled: true};
+    }
+    const still = !loading && now - start >= limits.stillMs && idle >= limits.stillMs;
+    if (still || now - start >= limits.pendingCapMs || (pending === 0 && now - lastPending >= limits.idleCapMs)) {
       return {settle_ms: now - start, settled: false};
     }
+  }
+}
+
+export function loadPoll() {
+  const watch = globalThis.__macUseWatch, load = performance.getEntriesByType('navigation')[0];
+  // The scripts that build a page run before its DOMContentLoaded, when the document already counts as interactive.
+  return {isNew: !watch, idle: watch ? performance.now() - watch.last : 0, text: document.body?.innerText.length ?? 0,
+    arriving: load?.responseEnd === 0, parsing: load ? !load.domContentLoadedEventEnd : document.readyState === 'loading',
+    read: Boolean(globalThis.__macUsePage?.rows)};
+}
+
+const unanswered = tab => new Error(`The server of ${tab.pendingUrl || 'this page'} has not answered yet. The tab goes on loading; use wait_for with browser: true, or navigate again.`);
+
+const loadLimits = {pollMs: 50, quietMs: 100, textMs: 300, stillTextMs: 1500, othersMs: 1000, capMs: 4000, lateMs: 14000};
+
+// Waits until a new document has its content, so a page is not read as an empty shell. Its load event can be
+// ten seconds later: that waits for every advertisement, and a page that polls is never done asking.
+export async function loaded(session, ctx, limits = loadLimits) {
+  const start = Date.now();
+  let parsed, text, since;
+  // Once per request: a page with a slow advertisement is still loading when it is read right after this.
+  if (ctx) ctx.waited = true;
+  for (;; await new Promise(resolve => setTimeout(resolve, limits.pollMs))) {
+    const tab = await ownedTab(session, ctx);
+    const state = debuggerTabs.get(tab.id);
+    if (state?.dialog) return tab;
+    const late = Date.now() - start >= limits.lateMs;
+    // Until the server answers, the tab still holds the document it is leaving.
+    if (!tab.url || tab.pendingUrl) {
+      if (late) throw unanswered(tab);
+      continue;
+    }
+    const [{result: page}] = await executePageScript({target: {tabId: tab.id}, func: loadPoll}, ctx);
+    const now = Date.now();
+    if (page?.isNew) {
+      parsed = undefined;
+      await executePageScript({target: {tabId: tab.id}, func: settleBegin}, ctx);
+    }
+    if (!page?.parsing) parsed ??= now;
+    if (page?.text !== text) { text = page?.text; since = now; }
+    const done = tab.status !== 'loading' && !pendingRequests(state?.open, 0) && (page?.idle ?? 1e9) >= limits.quietMs;
+    if (done || page?.read) return tab;
+    // Text that has stopped growing is the content, unless the page asks for more: for a moment anybody's
+    // answer counts, then only that of its own site. Before its scripts ran a page needs more patience, and one
+    // the server is still sending is not there.
+    const still = text >= 200 && !page?.arriving ? now - since : 0;
+    const site = now - parsed >= limits.othersMs ? siteOf(tab.url) : undefined;
+    const shown = parsed && still >= limits.textMs && !pendingRequests(state?.open, 0, now, site);
+    if (shown || still >= (parsed ? limits.stillTextMs : limits.capMs) || now - parsed >= limits.capMs || late) return tab;
   }
 }
 
@@ -254,8 +544,11 @@ async function keepAwake(tabId) {
   }
   if (!state.awake) {
     await chrome.debugger.sendCommand({tabId}, 'Emulation.setFocusEmulationEnabled', {enabled: true});
-    // Page events report a JavaScript dialog, which blocks every script in the page.
+    // Page events report a JavaScript dialog, which blocks every script in the page; network events
+    // report what the page still waits for. Response bodies are not needed, so none are kept.
     await chrome.debugger.sendCommand({tabId}, 'Page.enable');
+    state.open = new Map();
+    await chrome.debugger.sendCommand({tabId}, 'Network.enable', {maxTotalBufferSize: 0, maxResourceBufferSize: 0});
     state.awake = true;
   }
   return state;
@@ -277,6 +570,9 @@ export async function handleRequest(request, ctx = {}) {
   if (operation === 'browser_close') {
     const entry = sessions.get(session);
     if (!entry) return {closed: false, released: false};
+    // A tab that a script opened since the last look is told now or never.
+    const opened = debuggerTabs.get(entry.tabId)?.opened;
+    const released = {released: true, ...(opened === undefined ? {} : {tab_opened: opened})};
     if (debuggerTabs.has(entry.tabId)) {
       await chrome.debugger.detach({tabId: entry.tabId});
       debuggerTabs.delete(entry.tabId);
@@ -285,23 +581,29 @@ export async function handleRequest(request, ctx = {}) {
     try { tab = await chrome.tabs.get(entry.tabId); }
     catch {
       sessions.delete(session);
-      return {closed: false, released: true};
+      return {closed: false, ...released};
     }
     if (entry.takenOver || tab.active) {
       sessions.delete(session);
-      return {closed: false, released: true};
+      return {closed: false, ...released};
     }
     sessions.delete(session);
     try {
       await chrome.tabs.remove(entry.tabId);
-      return {closed: true, released: true};
+      return {closed: true, ...released};
     } catch {
-      return {closed: false, released: true};
+      return {closed: false, ...released};
     }
   }
   if (operation === 'browser_open') {
     const url = validURL(args.url);
-    if (sessions.has(session)) throw new Error('Release the current tab with browser_close before opening another.');
+    if (sessions.has(session)) {
+      const entry = sessions.get(session);
+      const tab = await chrome.tabs.get(entry.tabId).catch(() => undefined);
+      if (tab && !tab.active && !entry.takenOver) return handleRequest({operation: 'browser_navigate', session, arguments: args}, ctx);
+      // The user took the previous tab; leave it to them and open another.
+      await handleRequest({operation: 'browser_close', session});
+    }
     if (sessions.size >= 32) throw new Error('Release an existing mac-use browser session first.');
     const window = await chrome.windows.getLastFocused({windowTypes: ['normal']});
     if (window.incognito) throw new Error('Open a regular Chrome window in the profile you want to use.');
@@ -320,7 +622,13 @@ export async function handleRequest(request, ctx = {}) {
       // Grouping is cosmetic; a failure must not fail browser_open.
       try { sessions.get(session).groupId = await groupTab(tab); } catch {}
     }
-    return {url, loading: true, next: 'Use browser_snapshot to read the page after navigation.'};
+    // The tab is open whatever happens next, so a page that cannot be read yet does not fail the call.
+    try {
+      await loaded(session, ctx);
+      return await handleRequest({operation: 'browser_snapshot', session, arguments: args}, ctx);
+    } catch (error) {
+      return {url, loading: true, next: `The tab is open but its page was not read: ${error.message}`};
+    }
   }
   if (extendedTools.includes(operation)) return extendedRequest(operation, session, args, ctx);
   if (!['browser_snapshot', 'browser_act'].includes(operation)) throw new Error('Unknown browser operation.');
@@ -333,37 +641,42 @@ export async function handleRequest(request, ctx = {}) {
   // Snapshots and DOM actions do not need the debugger; without it the deadline still bounds the call.
   try { await keepAwake(tab.id); } catch {}
   if (debuggerTabs.get(tab.id)?.dialog) return {dialog: debuggerTabs.get(tab.id).dialog};
-  if (tab.status === 'loading') {
-    if (operation === 'browser_act') throw new Error('The page is still loading. Take a browser_snapshot again shortly.');
-    const deadline = Date.now() + 10000;
-    while (tab.status === 'loading' && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-      tab = await ownedTab(session, ctx);
-    }
-    if (tab.status === 'loading') throw new Error('The page did not finish loading within 10 seconds.');
-  }
+  if (tab.status === 'loading' && !ctx.waited) tab = await loaded(session, ctx);
   if (new URL(tab.url).protocol !== 'about:') validURL(tab.url);
   const run = (world, func, funcArgs) => executePageScript({target: {tabId: tab.id}, world, func, args: funcArgs}, ctx);
-  if (operation === 'browser_act') await run('MAIN', settleBegin);
-  let results = await run('ISOLATED', pageOperation, [operation, operation === 'browser_act' ? {...args, reportErrors: true} : args]);
+  const wasLoading = tab.status === 'loading';
   let settled = {};
   if (operation === 'browser_act') {
-    if (results[0]?.result?.error) throw new Error(results[0].result.error);
-    if (!results[0]?.result) throw new Error('The page did not return a snapshot.');
-    settled = await settle(session, settleLimits, ctx);
-    // Refs from the pre-settle snapshot are replaced by one that shows the settled page.
-    results = await run('ISOLATED', pageOperation, ['browser_snapshot', {}]);
+    const mark = Date.now();
+    await run('ISOLATED', settleBegin);
+    const [acted] = await run('ISOLATED', pageOperation, [operation, {...args, reportErrors: true}]);
+    if (acted?.result?.error) throw new Error(acted.result.error);
+    if (!acted?.result) throw new Error('The page did not answer the action.');
+    settled = await settle(session, {...limitsFor(args, ['fill', 'type'].includes(args.action)), mark, wasLoading}, ctx);
+    args.changes = true;
   }
+  const results = await run('ISOLATED', pageOperation, ['browser_snapshot', {...args, reportErrors: true}]);
   // Selection during the call withholds the result: it may show what the user is now doing.
   await ownedTab(session, ctx);
-  if (!results[0]?.result) throw new Error('The page did not return a snapshot.');
-  return {...results[0].result, ...settled};
+  if (!results[0]?.result || results[0].result.error) throw new Error(`The page did not return a snapshot${results[0]?.result ? `: ${results[0].result.error}` : '.'}`);
+  // Not told in a look the caller is not shown, or it would be lost.
+  const state = debuggerTabs.get(tab.id), opened = args.peek ? undefined : state?.opened;
+  if (opened !== undefined) state.opened = undefined;
+  return {...results[0].result, ...settled, ...(opened === undefined ? {} : {tab_opened: opened})};
 }
 
 async function executePageScript(options, ctx) {
   if (ctx?.aborted) throw new Error('This request was abandoned after its deadline.');
   const tab = await chrome.tabs.get(options.target.tabId);
-  if (new URL(tab.url).protocol !== 'about:') return chrome.scripting.executeScript(options);
+  if (!tab.url) throw unanswered(tab);
+  if (new URL(tab.url).protocol !== 'about:') {
+    // By default Chrome holds a script back until the document is parsed, which can take a slow page ten seconds.
+    try { return await chrome.scripting.executeScript({...options, injectImmediately: true}); }
+    catch (error) {
+      if (!/showing error page/.test(error?.message)) throw error;
+      throw new Error(`The page did not load: Chrome shows an error page for ${tab.url}. Check the address or the server, then navigate again.`);
+    }
+  }
   // chrome.scripting cannot inject into about: pages; evaluate through the debugger instead.
   const source = {tabId: tab.id};
   const state = await keepAwake(tab.id);
@@ -395,6 +708,14 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     for (const waiter of dialogWaiters) if (waiter.tabId === source.tabId) waiter.opened();
   }
   if (method === 'Page.javascriptDialogClosed') state.dialog = undefined;
+  // Images, fonts, beacons and sockets do not decide whether a page can be read.
+  if (method === 'Network.requestWillBeSent' && ['Document', 'Script', 'Stylesheet', 'XHR', 'Fetch'].includes(params.type)) state.open?.set(params.requestId, {sent: Date.now(), url: params.request?.url, loader: params.loaderId});
+  if (method === 'Network.responseReceived' && state.open?.has(params.requestId)) state.open.get(params.requestId).answered = Date.now();
+  if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') state.open?.delete(params.requestId);
+  // Without a user gesture Chrome blocks it.
+  if (method === 'Page.windowOpen' && params.userGesture) state.opened = params.url;
+  // Nothing reports the end of what the previous document still waited for.
+  if (method === 'Page.frameNavigated' && !params.frame.parentId) for (const [id, {loader}] of state.open ?? []) if (loader !== params.frame.loaderId) state.open.delete(id);
   if (method === 'Runtime.executionContextCreated') {
     const context = params.context;
     if (context.origin === `chrome-extension://${chrome.runtime.id}` || context.name === 'mac-use-about') state.contextId = context.id;
@@ -409,31 +730,34 @@ const extendedTools = ['browser_navigate', 'browser_click', 'browser_type', 'bro
 export function resolveTarget(args) {
   // executeScript drops thrown messages; with reportErrors the reason is returned instead.
   try {
-    const element = args.ref ? globalThis.__macUseSnapshot?.get(args.ref)?.element
-      : args.css_selector ? document.querySelector(args.css_selector) : undefined;
-    if ((args.ref || args.css_selector) && !element?.isConnected) throw new Error('stale_reference: take a new browser_snapshot.');
+    const page = globalThis.__macUsePage;
+    const element = args.ref ? page?.find?.(args.ref) : args.css_selector ? document.querySelector(args.css_selector) : undefined;
+    if ((args.ref || args.css_selector) && !element?.isConnected) throw new Error(args.ref ? 'stale_reference: take a new browser_snapshot.' : 'No element matches this css_selector.');
     if (!element) {
       if (!Number.isFinite(args.x) || !Number.isFinite(args.y) || args.x < 0 || args.y < 0 || args.x >= innerWidth || args.y >= innerHeight) throw new Error('A ref or finite viewport x,y is required.');
       return {x: args.x, y: args.y};
     }
-    const entry = args.ref && globalThis.__macUseSnapshot.get(args.ref);
-    const signature = {
-      role: element.getAttribute('role') || element.tagName.toLowerCase(),
-      name: (element.getAttribute('aria-label') || element.labels?.[0]?.innerText || element.innerText || element.getAttribute('name') || '').trim().slice(0, 500),
-      type: element.type || '', disabled: Boolean(element.disabled || element.getAttribute('aria-disabled') === 'true'),
-      readOnly: Boolean(element.readOnly), href: element.getAttribute('href') || '',
-      value: element.type === 'password' ? '' : String(element.value ?? '').slice(0, 1000)
-    };
-    if (entry && JSON.stringify(signature) !== JSON.stringify(entry.signature)) throw new Error('stale_reference: take a new browser_snapshot.');
     if (element.disabled || element.getAttribute('aria-disabled') === 'true') throw new Error('The element is disabled.');
-    element.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
-    const rect = element.getBoundingClientRect();
+    const target = page?.shown?.(element) ?? element;
+    target.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+    const rect = target.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) throw new Error('The element is not visible.');
-    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-    const top = document.elementFromPoint(x, y);
-    if (top && top !== element && !element.contains(top) && element.getRootNode()?.host !== top) throw new Error('element is covered');
-    if (args.focus) element.focus({preventScroll: true});
-    return {x, y, href: element.href};
+    // The middle can lie under a badge or a sticky bar while the rest of the control is free.
+    let point, first;
+    for (const [across, down] of [[0.5, 0.5], [0.2, 0.5], [0.8, 0.5], [0.5, 0.2], [0.5, 0.8]]) {
+      const x = rect.left + rect.width * across, y = rect.top + rect.height * down;
+      const hit = document.elementFromPoint(x, y);
+      const top = page?.coveringAt ? page.coveringAt(target, x, y) : hit === target || target.contains(hit) ? undefined : hit;
+      if (!top) { point = {x, y}; break; }
+      first ??= top;
+    }
+    if (!point) throw page?.cover?.(first) ?? new Error('element is covered');
+    if (args.follow) page?.stayHere?.(element);
+    if (args.focus) {
+      element.focus({preventScroll: true});
+      if (args.replace) { if (element.select) element.select(); else getSelection().selectAllChildren(element); }
+    }
+    return {...point, href: element.href, ...(args.focus ? {singleLine: element.tagName === 'INPUT'} : {})};
   } catch (error) {
     if (args.reportErrors) return {error: String(error?.message || error)};
     throw error;
@@ -458,24 +782,38 @@ async function extendedRequest(operation, session, args, ctx) {
     return result[0].result;
   };
   const allow = ctx.allowActive ? {allow_while_user_active: true} : {};
-  const snapshot = async extra => ({...await handleRequest({operation: 'browser_snapshot', session, arguments: allow}, ctx), ...extra});
+  const reading = {...allow, query: args.query, elements: args.elements};
+  const snapshot = async extra => ({...await handleRequest({operation: 'browser_snapshot', session, arguments: {...reading, changes: true}}, ctx), ...extra});
   if (operation === 'browser_navigate') {
     if (typeof args.url !== 'string') throw new Error('url must be a string.');
     const url = new URL(args.url);
     if (!['http:', 'https:', 'about:'].includes(url.protocol)) throw new Error('Only HTTP, HTTPS and about URLs are supported.');
-    await run(() => { globalThis.__macUseSnapshot = undefined; }, []);
+    // A page that failed to load, or never came, runs no script and has no refs to forget.
+    await run(() => { globalThis.__macUseSnapshot = globalThis.__macUsePage = undefined; }, []).catch(error => { if (!/did not load|has not answered/.test(error.message)) throw error; });
+    await keepAwake(tab.id).catch(() => {});
     await ownedTab(session, ctx);
     await chrome.tabs.update(tab.id, {url: url.href});
-    await settle(session, settleLimits, ctx);
-    return snapshot({});
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await loaded(session, ctx);
+    return handleRequest({operation: 'browser_snapshot', session, arguments: reading}, ctx);
   }
+  const began = Date.now(), wasLoading = tab.status === 'loading';
+  // A script's answer is what it returns. The page is only worth reading again when the script changed it.
+  const scriptResult = async value => {
+    const result = {result: clip(value ?? null)};
+    const {touched} = await run(settlePoll, []) ?? {};
+    const now = await ownedTab(session, ctx);
+    if (!pendingRequests(debuggerTabs.get(tab.id)?.open, began) && touched === false && (wasLoading || now.status !== 'loading') && now.url === tab.url) return {...result, url: now.url};
+    await settle(session, {...settleLimits, mark: began, wasLoading}, ctx);
+    return {...result, ...await handleRequest({operation: 'browser_snapshot', session, arguments: {...reading, changes: true, limit: 3000}}, ctx)};
+  };
   if (operation === 'page') {
     if (!['execute_javascript', 'get_text', 'query_dom', 'click_element', 'insert_text', 'type_keystrokes'].includes(args.action)) throw new Error('Unsupported page action.');
     args = {...args, css_selector: args.css_selector || args.selector};
     if (args.action === 'get_text' || args.action === 'query_dom') {
       if (args.action === 'query_dom' && typeof args.css_selector !== 'string') throw new Error('css_selector is required.');
       if (args.attributes !== undefined && (!Array.isArray(args.attributes) || args.attributes.some(a => typeof a !== 'string'))) throw new Error('attributes must be strings.');
-      return {result: await run(pageQuery, [args])};
+      return {result: clip(await run(pageQuery, [args]))};
     }
     if (args.action !== 'execute_javascript') return extendedRequest(args.action === 'click_element' ? 'browser_click' : 'browser_type', session,
       {...args, mode: args.action === 'type_keystrokes' ? 'keystrokes' : 'insert_text'}, ctx);
@@ -483,7 +821,9 @@ async function extendedRequest(operation, session, args, ctx) {
   }
   if (operation === 'browser_download') {
     if (typeof args.ref !== 'string' || typeof args.directory !== 'string' || !args.directory.startsWith('/')) throw new Error('ref and absolute directory are required.');
-    const target = await run(resolveTarget, [args]);
+    const target = await run(resolveTarget, [{...args, reportErrors: true}]);
+    if (target?.error) throw new Error(target.error);
+    if (!target?.href) throw new Error('The ref is not a link.');
     const url = validURL(target.href);
     await ownedTab(session, ctx);
     const id = await chrome.downloads.download({url, filename: `mac-use/${crypto.randomUUID()}`, saveAs: false, conflictAction: 'uniquify'});
@@ -509,13 +849,36 @@ async function extendedRequest(operation, session, args, ctx) {
   if (operation === 'browser_set_input_files' && (typeof args.ref !== 'string' || !Array.isArray(args.paths) || args.paths.some(p => typeof p !== 'string' || !p.startsWith('/') || p.includes('\0')))) throw new Error('ref and absolute paths are required.');
   if (operation === 'browser_pointer' && !['hover', 'right_click', 'double_click', 'scroll', 'drag'].includes(args.action)) throw new Error('Unsupported pointer action.');
   const source = {tabId: tab.id};
-  const state = await keepAwake(tab.id);
+  let state;
+  try { state = await keepAwake(tab.id); }
+  catch (error) {
+    // Chrome refuses its debugger on a page that holds a frame of another extension. What does not need it still works.
+    if (operation === 'browser_click' && args.ref && (args.button ?? 'left') === 'left' && (args.click_count ?? 1) === 1) {
+      return handleRequest({operation: 'browser_act', session, arguments: {...reading, action: 'click', ref: args.ref}}, ctx);
+    }
+    if (operation === 'browser_type' && args.ref && (args.mode ?? 'insert_text') === 'insert_text' && !args.text.endsWith('\n')) {
+      return handleRequest({operation: 'browser_act', session, arguments: {...reading, action: args.replace ? 'fill' : 'type', ref: args.ref, text: args.text}}, ctx);
+    }
+    if (operation === 'page') {
+      await run(settleBegin, []);
+      const {value, error: failure} = await run(async code => {
+        try { return {value: await (0, eval)(code)}; } catch (error) { return {error: String(error)}; }
+      }, [args.javascript], 'MAIN');
+      if (failure) throw new Error(failure);
+      return scriptResult(value);
+    }
+    throw new Error(`Chrome refused trusted input on this page (${error.message}). Use browser_act with a ref.`);
+  }
   if (state.dialog && operation !== 'browser_dialog') return {dialog: state.dialog};
   const command = async (method, params = {}) => {
     await ownedTab(session, ctx);
     const result = await chrome.debugger.sendCommand(source, method, params);
     await ownedTab(session, ctx);
     return result;
+  };
+  const key = async (key, code, windowsVirtualKeyCode, text) => {
+    await command('Input.dispatchKeyEvent', {type: 'keyDown', key, code, windowsVirtualKeyCode, text});
+    await command('Input.dispatchKeyEvent', {type: 'keyUp', key, code, windowsVirtualKeyCode});
   };
   // The browser handles a dialog by itself; the page answers nothing while one is open.
   if (operation !== 'browser_dialog') await command('Runtime.enable');
@@ -536,27 +899,42 @@ async function extendedRequest(operation, session, args, ctx) {
       await command('DOM.setFileInputFiles', {backendNodeId: node.backendNodeId, files: args.paths});
     } finally { await command('Runtime.releaseObject', {objectId}); }
   } else if (operation === 'page') {
-    const result = await command('Runtime.evaluate', {expression: args.javascript, returnByValue: true, awaitPromise: false});
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'JavaScript failed.');
+    await run(settleBegin, []);
+    const evaluate = async expression => {
+      const result = await within(command('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}), 20000);
+      if (result === expired) throw new Error('The script did not finish within 20 seconds. It may still be running in the page.');
+      return result;
+    };
+    let result = await evaluate(args.javascript);
+    const reason = () => result.exceptionDetails?.exception?.description || result.exceptionDetails?.exception?.value || result.exceptionDetails?.text || '';
+    // Refused before any of it ran, a script can be run again inside a function or a block. The same
+    // error thrown while it ran comes with a stack, and then a second run could repeat an effect.
+    const refused = !result.exceptionDetails?.stackTrace && !reason().includes('\n') ? reason() : '';
+    if (/^SyntaxError: (Illegal return statement|await is only valid)/.test(refused)) result = await evaluate(`(async () => {${args.javascript}\n})()`);
+    else if (/^SyntaxError: Identifier '.*' has already been declared/.test(refused)) result = await evaluate(`{${args.javascript}\n}`);
+    if (result.exceptionDetails) throw new Error(String(reason()).split('\n').slice(0, 3).join(' '));
     if (state.dialog) return {dialog: state.dialog};
-    await settle(session, settleLimits, ctx);
-    return snapshot({result: result.result?.value ?? null});
+    return scriptResult(result.result?.value);
   } else {
     const point = async values => {
       const point = await run(resolveTarget, [{...values, reportErrors: true}]);
       if (point?.error) throw new Error(point.error);
       if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y) || point.x < 0 || point.y < 0) throw new Error('A ref or finite viewport x,y is required.');
-      return {x: point.x, y: point.y};
+      return point;
     };
-    const trustedInput = (reset = false) => run(() => {
-      if (!globalThis.__macUseInputListenerInstalled) {
-        for (const type of ['mousedown', 'wheel', 'keydown'])
-          window.addEventListener(type, () => { globalThis.__macUseInputSeen = (globalThis.__macUseInputSeen || 0) + 1; }, true);
-        globalThis.__macUseInputListenerInstalled = true;
-      }
-      if (reset) globalThis.__macUseInputSeen = 0;
-      return globalThis.__macUseInputSeen || 0;
-    }, [], 'MAIN');
+    // Counts the events of the input that arrive in the page. What goes into a frame, or an element that hides
+    // its content, is not seen from here and counts as arrived.
+    const watchInput = position => run(position => {
+      const input = globalThis.__macUseInput ??= {};
+      if (!input.listening) for (const type of ['pointermove', 'mousemove', 'pointerdown', 'mousedown', 'wheel', 'keydown', 'keyup']) window.addEventListener(type, () => { input.seen++; }, true);
+      input.listening = true;
+      const targetIn = root => position ? root.elementFromPoint(position.x, position.y) : root.activeElement;
+      let target = targetIn(document);
+      for (let inner; target?.shadowRoot && (inner = targetIn(target.shadowRoot)) && inner !== target;) target = inner;
+      input.seen = !target || /^(I?FRAME|OBJECT|EMBED)$/.test(target.tagName) || (target.tagName.includes('-') && !target.shadowRoot) ? 1 : 0;
+    }, [position]);
+    // A document that came since then says by itself that the input arrived.
+    const inputSeen = () => run(() => globalThis.__macUseInput?.seen ?? 1, []);
     const mouse = (type, position, extra = {}) => command('Input.dispatchMouseEvent', {type, ...position, ...extra});
     const click = async (position, button, count) => {
       if (!['left', 'right', 'middle'].includes(button) || ![1, 2, 3].includes(count)) throw new Error('Invalid button or click_count.');
@@ -567,17 +945,31 @@ async function extendedRequest(operation, session, args, ctx) {
       }
     };
     const checksTrustedInput = operation === 'browser_type' ? (args.mode ?? 'insert_text') === 'keystrokes' : !(operation === 'browser_pointer' && args.action === 'hover');
-    if (checksTrustedInput) await trustedInput(true);
+    await run(settleBegin, []);
     if (operation === 'browser_type') {
-      if (args.ref || args.css_selector) await point({...args, focus: true});
-      if ((args.mode ?? 'insert_text') === 'insert_text') await command('Input.insertText', {text: args.text});
-      else for (const key of args.text) {
-        await command('Input.dispatchKeyEvent', {type: 'keyDown', key, text: key});
-        await command('Input.dispatchKeyEvent', {type: 'keyUp', key});
+      const field = args.ref || args.css_selector ? await point({...args, focus: true, follow: true}) : {};
+      if ((args.mode ?? 'insert_text') === 'insert_text') {
+        // In a single-line field a line break has one meaning: submit.
+        const submits = field.singleLine && /\r?\n$/.test(args.text);
+        await command('Input.insertText', {text: submits ? args.text.replace(/\r?\n$/, '') : args.text});
+        if (submits) await key('Enter', 'Enter', 13, '\r');
+      } else {
+        await watchInput(null);
+        for (const character of args.text.replace(/\r\n/g, '\n')) {
+          // A line break or a tab only submits or moves on as the key itself.
+          if (character === '\n') await key('Enter', 'Enter', 13, '\r');
+          else if (character === '\t') await key('Tab', 'Tab', 9, undefined);
+          else {
+            await command('Input.dispatchKeyEvent', {type: 'keyDown', key: character, text: character});
+            await command('Input.dispatchKeyEvent', {type: 'keyUp', key: character});
+          }
+        }
       }
     } else {
-      const position = await point(args);
-      const destination = operation === 'browser_pointer' && args.action === 'drag' ? await point({ref: args.to_ref, x: args.to_x, y: args.to_y}) : null;
+      const at = async values => { const {x, y} = await point(values); return {x, y}; };
+      const position = await at({...args, follow: operation === 'browser_click' || args.action === 'double_click'});
+      const destination = operation === 'browser_pointer' && args.action === 'drag' ? await at({ref: args.to_ref, x: args.to_x, y: args.to_y}) : null;
+      await watchInput(position);
       if (operation === 'browser_click') await click(position, args.button ?? 'left', args.click_count ?? 1);
       else if (args.action === 'hover') await mouse('mouseMoved', position);
       else if (args.action === 'right_click' || args.action === 'double_click') await click(position, args.action === 'right_click' ? 'right' : 'left', args.action === 'double_click' ? 2 : 1);
@@ -591,11 +983,28 @@ async function extendedRequest(operation, session, args, ctx) {
         finally { await mouse('mouseReleased', destination, {button: 'left', clickCount: 1}); }
       }
     }
-    if (checksTrustedInput && await trustedInput() === 0) throw new Error('trusted_input_not_delivered: Chrome dropped trusted input to this tab; use browser_act (click/fill/type) or browser_type mode insert_text.');
+    // Chrome can acknowledge input a moment before the page has it.
+    for (let tries = 0; checksTrustedInput && args.text !== '' && await inputSeen() === 0; tries++) {
+      if (tries === 5) throw new Error('trusted_input_not_delivered: Chrome dropped trusted input to this tab; use browser_act (click/fill/type) or browser_type mode insert_text.');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
   }
   if (state.dialog) return {dialog: state.dialog};
-  await settle(session, settleLimits, ctx);
-  return snapshot({});
+  const settled = await settle(session, {...limitsFor(args, operation === 'browser_type'), mark: began, wasLoading}, ctx);
+  if (state.dialog) return {dialog: state.dialog};
+  return snapshot(settled);
+}
+
+// The host closes the connection, and with it every tab, on a message over 1 MB.
+export function bounded(response) {
+  return new TextEncoder().encode(JSON.stringify(response)).length <= 1000000 ? response
+    : {id: response.id, ok: false, error: 'The answer is larger than 1 MB. Pass query, or a css_selector for a smaller part of the page.'};
+}
+
+// One value is cut far below that; no reader needs more of it.
+function clip(value) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
+  return text.length <= 100000 ? value : `${text.slice(0, 100000)}… cut, ${text.length} characters in all`;
 }
 
 // One page that never answers (frozen, discarded or stuck in script) must not hold the queue
@@ -654,7 +1063,7 @@ function connect() {
       let response;
       try { response = {id: request.id, ok: true, ...(await runRequest(request))}; }
       catch (error) { response = {id: request.id, ok: false, error: String(error.message || error)}; }
-      if (port === connection) connection.postMessage(response);
+      if (port === connection) connection.postMessage(bounded(response));
     }).catch(() => {});
   });
   connection.onDisconnect.addListener(() => {

@@ -36,6 +36,35 @@ final class NativeSnapshotStoreTests: XCTestCase {
         XCTAssertTrue(CFEqual(new, element(3)))
     }
 
+    func testAnElementKeepsItsNumberAcrossReads() {
+        // An action answers with the token of a new read and only the rows that changed, so the caller
+        // goes on using ids of the earlier read with that token. Counted by position, "ax_1" had by then
+        // become whatever was inserted above the button.
+        let store = NativeSnapshotStore()
+        XCTAssertEqual(store.numbers(target: target, elements: [element(1), element(2), element(3)]), [0, 1, 2])
+        let after = [element(1), element(9), element(2), element(3)]
+        let numbers = store.numbers(target: target, elements: after)
+        XCTAssertEqual(numbers, [0, 3, 1, 2])
+        store.publish(target: target, tree: "after", elements: after, identities: ["Window", "New", "Send", "Attach"].map(identity), numbers: numbers)
+        store.bind(token: "after", tree: "after", target: target)
+        guard case .found(let found) = store.resolve(target: target, index: 1, token: "after", identity: live([9: "New", 2: "Send"])) else { return XCTFail() }
+        XCTAssertTrue(CFEqual(found, element(2)))
+        // A number whose element is gone is not in the read, instead of naming a newcomer.
+        let later = store.numbers(target: target, elements: [element(1), element(3), element(10)])
+        XCTAssertEqual(later, [0, 2, 4])
+        store.publish(target: target, tree: "later", elements: [element(1), element(3), element(10)], identities: ["Window", "Attach", "Other"].map(identity), numbers: later)
+        store.bind(token: "later", tree: "later", target: target)
+        guard case .changed = store.resolve(target: target, index: 1, token: "later", identity: live([10: "Other"])) else { return XCTFail("a gone element must not resolve") }
+        // Ids have three digits, so numbers are used again, but never one that is on the screen.
+        for start in stride(from: Int32(100), to: 2_100, by: 50) {
+            let read = [element(1)] + (start..<start + 50).map(element)
+            let given = store.numbers(target: target, elements: read)
+            XCTAssertEqual(given[0], 0)
+            XCTAssertEqual(Set(given).count, read.count)
+            XCTAssertTrue(given.allSatisfy { (0..<NativeElementID.maximumNodes).contains($0) })
+        }
+    }
+
     func testAControlThatBecameSomethingElseOrDisappearedIsRefused() {
         // The same AX element can be reused for another row; acting on it would hit the wrong thing.
         let store = NativeSnapshotStore()
@@ -83,7 +112,9 @@ final class NativeSnapshotStoreTests: XCTestCase {
         // that image no longer maps onto it, and guessing would click the wrong place.
         let store = NativeSnapshotStore()
         XCTAssertNil(store.screenshotPixelsPerPoint(target: target, windowSize: CGSize(width: 1668, height: 1264)))
+        XCTAssertNil(store.readAsPicture(target: target))
         store.recordScreenshot(target: target, imageSize: [1366, 1035], windowSize: CGSize(width: 1668, height: 1264))
+        XCTAssertEqual(store.readAsPicture(target: target), true, "an action then answers with a picture too")
         XCTAssertEqual(try XCTUnwrap(store.screenshotPixelsPerPoint(target: target, windowSize: CGSize(width: 1668, height: 1264))), 1366.0 / 1668.0, accuracy: 0.0001)
         XCTAssertNil(store.screenshotPixelsPerPoint(target: target, windowSize: CGSize(width: 1200, height: 900)))
     }

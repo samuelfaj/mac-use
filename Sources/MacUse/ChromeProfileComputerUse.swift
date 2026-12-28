@@ -27,8 +27,8 @@ public enum ChromeProfileConnection {
         var errorDescription: String? { message }
     }
 
-    /// The extension version that keeps its tab awake and answers every request before the host's limit.
-    public static let minimumExtensionVersion = "1.5.0"
+    /// The extension version that answers an action with what it changed and keeps refs valid across replies.
+    public static let minimumExtensionVersion = "1.6.0"
 
     public static func chromeIsRunning() -> Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty
@@ -65,7 +65,7 @@ public enum ChromeProfileConnection {
                 status["state"] = "connected"
             } else {
                 status["state"] = "outdated"
-                status["hint"] = "Chrome is running an older copy of the extension than this server needs (\(minimumExtensionVersion)); background tabs can freeze. Reload it in chrome://extensions."
+                status["hint"] = "Chrome is running an older copy of the extension than this server needs (\(minimumExtensionVersion)); replies carry less than the tools promise. Reload it in chrome://extensions."
             }
             return status
         } catch let failure as Failure where failure.kind == .timedOut {
@@ -299,14 +299,14 @@ public final class ChromeProfileComputerUseBackend: ComputerUseToolBackend, @unc
 
     public static func description(for name: String) -> String? {
         switch name {
-        case "browser_navigate": return "Navigate the session's owned background tab to an HTTP, HTTPS or about URL. Invalidates previous refs and returns a fresh snapshot."
-        case "browser_click": return "Trusted click on a snapshot ref or viewport x,y in the owned background tab. Returns a fresh snapshot."
-        case "browser_type": return "Type text into the owned background tab, optionally focusing a ref. insert_text inserts text; keystrokes sends key events per character. Returns a fresh snapshot."
-        case "browser_pointer": return "Hover, right-click, double-click, scroll or drag in the owned background tab using refs or viewport coordinates. Returns a fresh snapshot."
-        case "browser_dialog": return "Inspect, accept or dismiss a JavaScript dialog. Debugger stays attached while a dialog is open, otherwise detaches after each call. Only dialogs observed while attached are tracked."
-        case "browser_set_input_files": return "Set absolute local file paths on a file input ref in the owned background tab. Returns a fresh snapshot."
-        case "browser_download": return "Download a link ref through Chrome Downloads, then move the completed file to an existing absolute directory. Returns final path and a fresh snapshot."
-        case "page": return "Execute JavaScript, get text, query DOM attributes, click an element or type text in the owned background tab. Mutations return a fresh snapshot."
+        case "browser_navigate": return "Go to an HTTP, HTTPS or about URL in the session's own tab and return the page once it is ready. Earlier refs end."
+        case "browser_click": return "Trusted click on a ref or viewport x,y in the owned background tab. Waits for the page to settle and returns the rows that changed. tab_opened names a tab that a script opened in front of the user: open that address with browser_open instead of clicking again."
+        case "browser_type": return "Type into the owned background tab, optionally focusing a ref; replace clears the field first. In a single-line field a text that ends in \\n is submitted with Enter. keystrokes sends one key per character, \\n as Enter and \\t as Tab. Returns the rows that changed."
+        case "browser_pointer": return "Hover, right-click, double-click, scroll or drag in the owned background tab using refs or viewport coordinates. Returns the rows that changed."
+        case "browser_dialog": return "Inspect, accept or dismiss a JavaScript dialog. Only dialogs opened while the tab is owned are seen."
+        case "browser_set_input_files": return "Set absolute local file paths on a file input ref in the owned background tab; hidden file inputs are listed too. Returns the rows that changed."
+        case "browser_download": return "Download a link ref through Chrome Downloads, then move the completed file to an existing absolute directory. Returns its final path."
+        case "page": return "Execute JavaScript, get text, query DOM attributes, click an element or type text in the owned background tab. execute_javascript awaits promises, accepts return and await, and answers with the result, plus the rows that changed when the script changed the page. Prefer browser_snapshot with query for reading and refs for acting."
         default: return nil
         }
     }
@@ -322,7 +322,7 @@ public final class ChromeProfileComputerUseBackend: ComputerUseToolBackend, @unc
         case "browser_click":
             properties = point.merging(["button": ["type": "string", "enum": ["left", "right", "middle"]], "click_count": ["type": "integer", "enum": [1, 2, 3]]]) { _, new in new }
         case "browser_type":
-            properties = ["ref": string, "text": string, "mode": ["type": "string", "enum": ["insert_text", "keystrokes"]]]; required = ["text"]
+            properties = ["ref": string, "text": string, "replace": ["type": "boolean", "default": false], "mode": ["type": "string", "enum": ["insert_text", "keystrokes"]]]; required = ["text"]
         case "browser_pointer":
             properties = point.merging(["action": ["type": "string", "enum": ["hover", "right_click", "double_click", "scroll", "drag"]], "to_ref": string, "to_x": number, "to_y": number, "delta_x": number, "delta_y": number]) { _, new in new }; required = ["action"]
         case "browser_dialog":
@@ -335,8 +335,11 @@ public final class ChromeProfileComputerUseBackend: ComputerUseToolBackend, @unc
         default: return nil
         }
         if name != "browser_dialog" { properties["allow_while_user_active"] = allowWhileUserActive }
+        if !["browser_dialog", "browser_download"].contains(name) { properties["query"] = afterQuery }
         return ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
     }
+
+    static let afterQuery: [String: Any] = ["type": "string", "description": "Return the rows of the resulting page that contain this (a|b for alternatives) instead of the default."]
 
     /// Shared by every tool that yields to the user. Stealth stays the default; this is the escalation.
     static let allowWhileUserActive: [String: Any] = [
@@ -360,6 +363,23 @@ public final class ChromeProfileComputerUseBackend: ComputerUseToolBackend, @unc
         }
     }
 
+    /// Rows follow the rest as plain lines: inside JSON every quote and line break would be escaped.
+    /// `structured` keeps the reply as it is for the code in this server that parses it.
+    static func text(_ response: [String: Any], structured: Bool) throws -> String {
+        var header = response
+        var body = ""
+        if !structured {
+            header["id"] = nil
+            header["settle_ms"] = nil
+            for flag in ["ready", "settled"] where header[flag] as? Bool == true { header[flag] = nil }
+            for key in ["rows", "changes"] {
+                if let rows = header.removeValue(forKey: key) as? String { body += "\n\(key):\n\(rows)" }
+            }
+        }
+        let data = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self) + body
+    }
+
     public func invoke(name: String, arguments: [String: Any]) async -> ComputerUseToolResult {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
@@ -380,7 +400,9 @@ public final class ChromeProfileComputerUseBackend: ComputerUseToolBackend, @unc
                         }
                         downloadDirectory = URL(fileURLWithPath: path, isDirectory: true)
                     }
-                    var response = try send(["operation": name, "session": sessionID, "arguments": arguments], 40)
+                    // `wait_seconds` is for callers in this server that have less time than a page may take.
+                    var response = try send(["operation": name, "session": sessionID, "arguments": arguments.filter { $0.key != "wait_seconds" }],
+                                            arguments["wait_seconds"] as? Double ?? 40)
                     if let directory = downloadDirectory, response["ok"] as? Bool == true {
                         guard let path = response["download_path"] as? String, path.hasPrefix("/"), !path.contains("\0") else {
                             throw ChromeProfileConnection.Failure(message: "Chrome did not return an absolute completed download path.")
@@ -397,9 +419,8 @@ public final class ChromeProfileComputerUseBackend: ComputerUseToolBackend, @unc
                         response["path"] = destination.path
                         response.removeValue(forKey: "download_path")
                     }
-                    let data = try JSONSerialization.data(withJSONObject: response, options: [.sortedKeys])
                     continuation.resume(returning: ComputerUseToolResult(
-                        text: String(decoding: data, as: UTF8.self), isError: response["ok"] as? Bool != true
+                        text: try Self.text(response, structured: arguments["elements"] != nil), isError: response["ok"] as? Bool != true
                     ))
                 } catch {
                     continuation.resume(returning: ComputerUseToolResult(text: error.localizedDescription, isError: true))

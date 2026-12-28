@@ -188,8 +188,12 @@ struct InputNode {
     var id: String? = nil
     var role: String? = nil
     var label: String? = nil
+    var description: String? = nil
     var value: String? = nil
     var enabled: Bool? = nil
+    /// A password field reads as a text field; only its subrole tells.
+    var subrole: String? = nil
+    var isSecure: Bool { [role, subrole].contains("AXSecureTextField") }
     var children: [InputNode] = []
 
     static func menuIndex(title: String, nodes: [InputNode]) throws -> Int {
@@ -208,6 +212,16 @@ struct InputSnapshot {
     var focused: InputNode?
     var complete: Bool = true
 
+    /// Whether any of the `a|b` alternatives is in the title or in an element's text.
+    func shows(_ text: String) -> Bool? {
+        let needles = UITreeRows.needles(text)
+        guard let nodes else { return nil }
+        return ([title] + nodes.flatMap { [$0.label, $0.description, $0.value] }).contains { shown in
+            guard let shown = shown?.lowercased() else { return false }
+            return needles.contains { shown.contains($0) }
+        }
+    }
+
     func evaluate(_ expect: [String: Any]) -> [String: Any] {
         var checks: [[String: Any]] = []
         func add(_ name: String, _ value: Bool?) {
@@ -219,6 +233,8 @@ struct InputSnapshot {
         }
         if let wanted = expect["window_exists"] as? Bool { add("window_exists", windowExists == wanted) }
         if let text = expect["title_contains"] as? String { add("title_contains", title.map { $0.contains(text) }) }
+        if let text = expect["text"] as? String { let found = shows(text); add("text", found == false && !complete ? nil : found) }
+        if let text = expect["text_gone"] as? String { add("text_gone", windowExists ? shows(text).map { !$0 } : true) }
         if let spec = expect["element_exists"] as? [String: Any] {
             let found = nodes?.contains { matches($0, spec) }
             add("element_exists", found == false && !complete ? nil : found)
@@ -243,7 +259,10 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
     public static let mutationTools = ["click", "double_click", "drag", "type_text", "press_key", "hotkey", "move_cursor", "invoke_menu"]
 
     struct Effects {
-        var windows: () -> [ComputerUseNativeWindow] = { InputNative.listWindows(bundleID: nil) }
+        /// All windows, or only the target's: listing every app's windows takes about 30 ms per call.
+        var windows: (ComputerUseNativeHostTarget?) -> [ComputerUseNativeWindow] = { target in
+            target.map { InputNative.window(target: $0).map { [$0] } ?? [] } ?? InputNative.listWindows(bundleID: nil)
+        }
         var activity: (ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity = { InputNative.userActivity(target: $0) }
         var frontmost: () -> Int32? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
         var activate: (Int32) -> Bool = { NSRunningApplication(processIdentifier: $0)?.activate(options: []) ?? false }
@@ -273,6 +292,23 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
         /// A Chromium-family window that other windows cover completely: its pages are hidden and take no input.
         var hiddenChromium: (ComputerUseNativeHostTarget, CGRect) -> Bool = {
             InputNative.isChromiumFamily(pid: $0.pid) && InputNative.windowFullyCovered(target: $0, bounds: $1)
+        }
+        /// The app's windows by id, to report the ones an action opened or that it closed the target.
+        var appWindows: (Int32) -> [UInt32: String]? = { InputNative.appWindows(pid: $0) }
+        /// Whether the caller last read the window as a screenshot; nil when it has not read it.
+        var readAsPicture: (ComputerUseNativeHostTarget) -> Bool? = { NativeSnapshotStore.shared.readAsPicture(target: $0) }
+        /// The settled window: token for the next action and the rows that differ from the caller's last read.
+        var outcome: (ComputerUseNativeHostTarget, NativeSettle.Result, NativeSettleWatcher) async -> (token: String, changes: String?, settle: NativeSettle.Result)? = { target, settle, watcher in
+            let before = NativeSnapshotStore.shared.tree(target: target, token: NativeSnapshotStore.actionToken)
+            return await ComputerUseNativeHostBackend().outcome(target: target, before: before, settle: settle, watcher: watcher)
+                .map { ($0.observation.stateToken, $0.changes, $0.settle) }
+        }
+        /// The settled window as an image, whose pixels the next x,y are read from.
+        var picture: (ComputerUseNativeHostTarget) async -> (size: Any, image: ComputerUseContentPart)? = { target in
+            let shot = await ComputerUseNativeHostBackend().invoke(name: "screenshot", arguments: ["target_pid": Int(target.pid), "target_window_id": Int(target.windowID)])
+            guard !shot.isError, let image = shot.content.first(where: { $0.type == "image" }), let text = shot.content.first?.text,
+                  let header = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any], let size = header["image_size"] else { return nil }
+            return (size, image)
         }
         /// Listens for the app's reaction so the result can say whether anything changed.
         var settleWatcher: (ComputerUseNativeHostTarget) -> NativeSettleWatcher = { InputNative.settleWatcher(target: $0) }
@@ -345,7 +381,7 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
 
     public static func description(for name: String) -> String? {
         switch name {
-        case "click": return "Click an AX element or window-local screenshot pixel. Use action:pointer with element_id for explicit pointer delivery when AX reports success without a UI change. Background uses AX or pid-directed events without activation; foreground temporarily activates and restores prior app. Desktop scope uses screen points."
+        case "click": return "Click an AX element or window-local screenshot pixel. Returns the rows that changed, or a screenshot for a pixel click. Use action:pointer with element_id for explicit pointer delivery when AX reports success without a UI change. Background uses AX or pid-directed events without activation; foreground temporarily activates and restores prior app. Desktop scope uses screen points."
         case "double_click": return "Open an AX element with AXOpen when available, otherwise double-click its center or supplied window-local screenshot pixels."
         case "drag": return "Drag between window-local screenshot pixels with timed mouse events; background by default."
         case "type_text": return "Insert text through AX, falling back to keyboard events. A newline or tab in the text is sent as a real Return or Tab key press, so \"query\\n\" types and submits. Desktop scope types into frontmost app."
@@ -354,7 +390,7 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
         case "move_cursor": return "Window scope reports an overlay position only, without moving real pointer. Desktop scope warps real pointer in screen points."
         case "get_cursor_position": return "Return real cursor position in screen points."
         case "invoke_menu": return "Walk app AX menu titles one level at a time, refusing missing, ambiguous or disabled items; press final item without activation."
-        case "verify_state": return "Evaluate deterministic window checks plus expect.criteria (1-8 natural-language checks, at most 200 characters each). One cheap decision-model request (nace-ai/drex-max-v2, liquid/d1.3-ultra on fallback) over filtered AX labels/roles, the scrubbed title and the window screenshot (1024 px; none with a secure field), never field values as text. No key returns unknown with filtered evidence for the session LLM. Return pass, fail or unknown per check, with engine and image_attached."
+        case "verify_state": return "Check a window: text or text_gone, title, an element, its value or the focus, plus expect.criteria (1-8 natural-language checks, at most 200 characters each). target_app alone is enough. Criteria take one cheap decision-model request (nace-ai/drex-max-v2, liquid/d1.3-ultra on fallback) over filtered AX labels, the static text, the scrubbed title and the window screenshot (1024 px; none with a password field), never field values as text. No key returns unknown with filtered evidence for you. Returns pass, fail or unknown per check, with engine and image_attached. To wait for it instead, use wait_for."
         default: return nil
         }
     }
@@ -376,11 +412,14 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
             properties["delivery_mode"] = ["type": "string", "enum": ["background", "foreground"], "default": "background"]
         }
         if mutationTools.contains(name) { properties["allow_while_user_active"] = ChromeProfileComputerUseBackend.allowWhileUserActive }
+        if mutationTools.contains(name) && name != "move_cursor" {
+            properties["observe"] = ["type": "string", "enum": ["auto", "changes", "screenshot", "none"], "default": "auto", "description": "What to return after the action: the rows that changed, or a screenshot when you work with x,y or last read this window as one."]
+        }
         if ["press_key", "hotkey"].contains(name) {
             properties["element_id"] = ["type": "string", "description": "Give this element keyboard focus first; keys otherwise go to whatever holds focus."]
         }
         if ["click", "double_click", "type_text", "press_key", "hotkey"].contains(name) {
-            properties["expected_state_token"] = ["type": "string", "description": "Optional: the state_token of the get_ui_tree that element_id came from. Without it the id refers to the tree last returned for this window."]
+            properties["expected_state_token"] = ["type": "string", "description": "Optional: the state_token of a read of this window. Without it the id refers to the tree last returned."]
         }
         switch name {
         case "click", "double_click":
@@ -403,7 +442,7 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
             let selector: [String: Any] = ["type": "object", "properties": ["role": string, "label": string], "required": ["role", "label"], "additionalProperties": false]
             let value: [String: Any] = ["type": "object", "properties": ["element_id": string, "role": string, "label": string, "equals": string], "required": ["equals"], "oneOf": [["required": ["element_id"]], ["required": ["role", "label"]]], "additionalProperties": false]
             properties["expect"] = ["type": "object", "minProperties": 1, "additionalProperties": false,
-                                    "properties": ["criteria": ["type": "array", "minItems": 1, "maxItems": 8, "items": ["type": "string", "minLength": 1, "maxLength": 200]], "title_contains": string, "element_exists": selector, "element_value": value,
+                                    "properties": ["criteria": ["type": "array", "minItems": 1, "maxItems": 8, "items": ["type": "string", "minLength": 1, "maxLength": 200]], "title_contains": string, "text": string, "text_gone": string, "element_exists": selector, "element_value": value,
                                                    "focused_element": selector, "window_exists": ["type": "boolean"]]]
             required.append("expect")
         default: break
@@ -424,25 +463,27 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
             let result = try await NativeSnapshotStore.$actionToken.withValue(arguments["expected_state_token"] as? String) {
                 try await perform(name: name, arguments: arguments)
             }
-            let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
-            return ComputerUseToolResult(text: String(decoding: data, as: UTF8.self))
+            let data = try JSONSerialization.data(withJSONObject: result.object, options: [.sortedKeys, .withoutEscapingSlashes])
+            return ComputerUseToolResult(content: [.text(String(decoding: data, as: UTF8.self))] + (result.image.map { [$0] } ?? []))
         } catch { return ComputerUseToolResult(text: String(describing: error), isError: true) }
     }
 
-    private func perform(name: String, arguments a: [String: Any]) async throws -> [String: Any] {
+    private func perform(name: String, arguments a: [String: Any]) async throws -> (object: [String: Any], image: ComputerUseContentPart?) {
         try Self.validate(name: name, arguments: a)
         if name == "get_cursor_position" {
             guard let point = effects.cursor() else { throw InputToolsError("cursor unavailable") }
-            return ["x": point.x, "y": point.y, "coordinate_space": "screen_points"]
+            return (["x": point.x, "y": point.y, "coordinate_space": "screen_points"], nil)
         }
         let desktop = a["scope"] as? String == "desktop"
-        let windows = effects.windows()
+        let windows: [ComputerUseNativeWindow]
         let target: InputTarget
         if desktop {
             guard let pid = effects.frontmost() else { throw InputToolsError("frontmost application unavailable") }
+            windows = effects.windows(nil)
             target = windows.first { $0.target.pid == pid }?.target ?? InputTarget(pid: pid, windowID: 0)
         } else {
             target = InputTarget(pid: Int32((a["target_pid"] as! NSNumber).int64Value), windowID: UInt32((a["target_window_id"] as! NSNumber).int64Value))
+            windows = effects.windows(target)
         }
         if name == "verify_state" {
             let snapshot = effects.snapshot(target)
@@ -450,7 +491,7 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
             var result = snapshot.evaluate(expect)
             if let criteria = expect["criteria"] as? [String] {
                 let labels = (snapshot.nodes ?? []).compactMap { node -> (role: String, label: String)? in
-                    guard let role = node.role, role != "AXSecureTextField", let label = node.label else { return nil }
+                    guard let role = node.role, !node.isSecure, let label = node.label else { return nil }
                     return (role, label)
                 }
                 var checks: [[String: Any]]
@@ -458,11 +499,13 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
                     // A switch's state, a progress bar or an error banner is in the pixels, not the labels.
                     var captured: (url: String?, skipReason: String?) = (nil, nil)
                     if jevAvailable() {
-                        let secure = (snapshot.nodes ?? []).contains { $0.role == "AXSecureTextField" }
+                        let secure = (snapshot.nodes ?? []).contains(where: \.isSecure)
                         captured = secure ? (nil, "secure_field") : await effects.capture(target)
                     }
+                    let isText = { (node: InputNode) in ["AXStaticText", "AXHeading"].contains(node.role) }
                     checks = try await jev.verify(criteria: criteria, title: snapshot.title, labels: labels,
-                                                  available: jevAvailable(), secrets: (snapshot.nodes ?? []).compactMap(\.value),
+                                                  text: (snapshot.nodes ?? []).filter(isText).compactMap { $0.value ?? $0.label },
+                                                  available: jevAvailable(), secrets: (snapshot.nodes ?? []).filter { !isText($0) }.compactMap(\.value),
                                                   image: captured.url)
                     if captured.url == nil, jevAvailable() {
                         for index in checks.indices { checks[index]["image_skip_reason"] = captured.skipReason ?? "capture_unavailable" }
@@ -475,10 +518,13 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
                 result["checks"] = combined
                 result["result"] = results.contains("fail") ? "fail" : (results.contains("unknown") ? "unknown" : "pass")
             }
-            return result
+            return (result, nil)
         }
         let window = windows.first { $0.target == target }
-        guard desktop || window != nil else { throw InputToolsError("target window unavailable") }
+        guard desktop || window != nil else {
+            let now = (effects.appWindows(target.pid) ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key) \"\($0.value)\"" }.joined(separator: ", ")
+            throw InputToolsError("target window unavailable. " + (now.isEmpty ? "Call list_windows." : "Windows of this app now: \(now)"))
+        }
         let yieldsToUser = a["allow_while_user_active"] as? Bool != true
         func guardActivity() throws {
             if yieldsToUser, effects.activity(target) == .human {
@@ -668,11 +714,32 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
         // "ok" only means the input was accepted. Listen for the app's reaction and say what was seen.
         let watcher = desktop || name == "move_cursor" ? nil : effects.settleWatcher(target)
         defer { watcher?.cancel() }
+        let windowsBefore = watcher == nil ? nil : effects.appWindows(target.pid)
         var result = try act()
+        var image: ComputerUseContentPart?
         if !desktop, result["delivery"] as? String == "background", let window, effects.hiddenChromium(target, window.bounds) {
             result["warning"] = "This window is completely covered by other windows. Chromium does not process input for a page it is not showing, so this probably had no effect: use the browser tools for web pages, or delivery_mode: \"foreground\"."
         }
-        if let settle = watcher?.wait() {
+        if let watcher {
+            var settle = watcher.wait()
+            let windowsNow = effects.appWindows(target.pid)
+            let opened = ComputerUseNativeHostBackend.opened(before: windowsBefore, now: windowsNow)
+            if !opened.isEmpty { result["windows_opened"] = opened }
+            let observe = a["observe"] as? String ?? "auto"
+            if effects.windows(target).isEmpty || ComputerUseNativeHostBackend.closed(target: target, before: windowsBefore, now: windowsNow) {
+                result["window_closed"] = true
+                settle = settle.seeingChange()
+            } else if NativeSettle.pace.observes, observe != "none" {
+                let inPixels = a["x"] != nil || a["from_x"] != nil || (a["element_id"] == nil && effects.readAsPicture(target) != false)
+                if observe == "screenshot" || (observe == "auto" && inPixels), let picture = await effects.picture(target) {
+                    result["image_size"] = picture.size
+                    image = picture.image
+                } else if let outcome = await effects.outcome(target, settle, watcher) {
+                    settle = outcome.settle
+                    result["state_token"] = outcome.token
+                    if let changes = outcome.changes { result["changes"] = changes }
+                }
+            }
             result["effect"] = settle.effect
             result["settle_ms"] = settle.elapsedMilliseconds
         }
@@ -684,7 +751,7 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
             result["took_focus"] = true
             result["focus_returned"] = effects.activate(previous)
         }
-        return result
+        return (result, image)
     }
 
     static func validate(name: String, arguments a: [String: Any]) throws {
@@ -706,7 +773,8 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
             guard let value = a[key] else { if required { throw InputToolsError("\(key) required") }; return }
             guard let items = value as? [String], items.allSatisfy({ !$0.isEmpty }) else { throw InputToolsError("\(key) must be strings") }
         }
-        for key in ["scope", "delivery_mode", "element_id", "button", "action", "text", "key", "expected_state_token"] where a[key] != nil { try string(key) }
+        for key in ["scope", "delivery_mode", "element_id", "button", "action", "text", "key", "expected_state_token", "observe"] where a[key] != nil { try string(key) }
+        if let observe = a["observe"] as? String, !["auto", "changes", "screenshot", "none"].contains(observe) { throw InputToolsError("invalid observe") }
         if let allow = a["allow_while_user_active"] {
             guard let flag = allow as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { throw InputToolsError("allow_while_user_active must be a boolean") }
         }
@@ -754,7 +822,8 @@ public final class InputToolsBackend: ComputerUseToolBackend, @unchecked Sendabl
                           criteria.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 200 }) else {
                         throw InputToolsError("criteria must contain 1-8 nonempty strings of at most 200 characters")
                     }
-                case "title_contains": guard raw is String else { throw InputToolsError("title_contains must be string") }
+                case "title_contains", "text", "text_gone":
+                    guard let text = raw as? String, key == "title_contains" || !UITreeRows.needles(text).isEmpty else { throw InputToolsError("\(key) must be a nonempty string") }
                 case "element_exists", "element_value", "focused_element":
                     guard let spec = raw as? [String: Any] else { throw InputToolsError("\(key) must be object") }
                     let value = key == "element_value"
@@ -814,20 +883,27 @@ private enum InputProduction {
     static func snapshot(target: InputTarget) -> InputSnapshot {
         let window = InputNative.listWindows(bundleID: nil, pid: target.pid).first { $0.target == target }
         guard let window else { return InputSnapshot(windowExists: false, title: nil, nodes: nil, focused: nil) }
-        guard let root = InputNative.exactAXWindow(target: target) else { return InputSnapshot(windowExists: true, title: window.title, nodes: nil, focused: nil) }
+        guard let read = InputNative.readElements(target: target) else { return InputSnapshot(windowExists: true, title: window.title, nodes: nil, focused: nil) }
         var nodes: [InputNode] = []
         var complete = true
-        var focused: InputNode?
-        let focusedRaw = InputNative.attribute(kAXFocusedUIElementAttribute as CFString, from: AXUIElementCreateApplication(target.pid))
-        let focusedElement = focusedRaw.flatMap { InputNative.axElement(from: $0) }
-        func visit(_ element: AXUIElement, depth: Int) {
-            guard depth <= NativeElementID.maximumDepth, nodes.count < NativeElementID.maximumNodes else { complete = false; return }
-            let item = node(element, id: "ax_\(nodes.count)")
-            nodes.append(item)
-            if let focusedElement, CFEqual(element, focusedElement) { focused = item }
-            for child in InputNative.children(of: element) { visit(child, depth: depth + 1) }
+        func visit(_ object: [String: Any]) {
+            if object["truncated"] != nil || object["rows_not_visible"] != nil { complete = false }
+            guard let id = object["id"] as? String else { return }
+            var value = object["value"] as? String
+            // The tree carries the start of a long value; a check on a value or a text needs all of it.
+            if let start = value, start.count > ComputerUseNativeHostBackend.NativePlatform.valueLimit,
+               let whole = InputNative.attribute(kAXValueAttribute as CFString, from: read.elements[nodes.count]) as? String { value = whole }
+            nodes.append(InputNode(id: id, role: object["role"] as? String,
+                                   label: object["title"] as? String ?? object["description"] as? String,
+                                   description: object["description"] as? String, value: value,
+                                   subrole: object["subrole"] as? String))
+            for child in object["children"] as? [[String: Any]] ?? [] { visit(child) }
         }
-        visit(root, depth: 0)
+        visit(read.tree)
+        let focusedRaw = InputNative.attribute(kAXFocusedUIElementAttribute as CFString, from: AXUIElementCreateApplication(target.pid))
+        let focused = focusedRaw.flatMap { InputNative.axElement(from: $0) }
+            .flatMap { wanted in read.elements.firstIndex { CFEqual($0, wanted) } }
+            .flatMap { nodes.indices.contains($0) ? nodes[$0] : nil }
         return InputSnapshot(windowExists: true, title: window.title, nodes: nodes, focused: focused, complete: complete)
     }
 }

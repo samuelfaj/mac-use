@@ -178,6 +178,33 @@ final class NativeMCPTests: XCTestCase {
         XCTAssertFalse(ComputerUseNativeHostBackend.NativePlatform.attributeIsAbsent(.cannotComplete))
     }
 
+    func testARowIsChosenOnlyWhereAPressCannotHaveArrived() {
+        // AppKit does not know a press on a row; a list drawn by the app itself says that it failed. After a timeout the
+        // press may have opened something, and the row of a button that refused is not what was asked for.
+        let selects = ComputerUseNativeHostBackend.NativePlatform.selectsRow
+        for error in [AXError.actionUnsupported, .attributeUnsupported, .failure] {
+            XCTAssertTrue(selects("AXRow", error), "\(error.rawValue)")
+            XCTAssertTrue(selects("AXCell", error), "\(error.rawValue)")
+            XCTAssertFalse(selects("AXButton", error), "\(error.rawValue)")
+        }
+        XCTAssertFalse(selects("AXRow", .cannotComplete))
+        XCTAssertFalse(selects("AXRow", .success))
+    }
+
+    func testTheColumnsOfATableAreNoHiddenRows() {
+        // They are among its children. A table that fitted whole was said to hide two rows, and a check for a text that
+        // is nowhere in it answered unknown instead of fail.
+        let hidden = ComputerUseNativeHostBackend.NativePlatform.hiddenRows
+        let rows = [String?](repeating: "AXRow", count: 4)
+        XCTAssertEqual(hidden(4, 6, rows), 0)
+        XCTAssertEqual(hidden(10, 13, ["AXGroup"] + rows), 6, "the header is no row")
+        // A search finds the columns that hold the text too. They do not make up for the rows without it.
+        XCTAssertEqual(hidden(4, 6, ["AXRow", "AXRow", "AXColumn", "AXColumn"]), 2)
+        XCTAssertEqual(hidden(3, 5, rows), 0, "a row more since they were counted")
+        // Not every list counts its rows. Then all of its children are taken for rows.
+        XCTAssertEqual(hidden(nil, 10, ["AXGroup", "AXGroup"]), 8)
+    }
+
     func testBatchAttributeResultsKeepAbsentSeparateFromValue() {
         // A batched CopyMultiple result encodes per-attribute AXErrors as AXValue;
         // misreading them would make SwiftUI's unset attributes look unreadable.
@@ -346,7 +373,7 @@ final class NativeMCPTests: XCTestCase {
         XCTAssertEqual(Set(tools.compactMap { $0["name"] as? String }), Set([
             "screenshot", "zoom", "list_windows", "get_ui_tree", "jev_decide", "doctor", "cua_status",
             "click_element", "set_value", "menu_shortcut", "restore_window", "scroll",
-            "browser_open", "browser_snapshot", "browser_act", "browser_close", "browser_status", "run_subtask", "run_steps",
+            "browser_open", "browser_snapshot", "browser_act", "browser_close", "browser_status", "run_subtask", "run_steps", "wait_for",
         ]).union(ChromeProfileComputerUseBackend.tools)
             .union(DesktopToolsBackend.observationTools + DesktopToolsBackend.mutationTools)
             .union(InputToolsBackend.observationTools + InputToolsBackend.mutationTools)
@@ -364,6 +391,10 @@ final class NativeMCPTests: XCTestCase {
         }
         XCTAssertEqual(required("set_value"), ["target_pid", "target_window_id", "expected_state_token", "value"])
         XCTAssertEqual(required("menu_shortcut"), ["target_pid", "target_window_id", "expected_state_token", "chord"])
+        // A read can name the app instead of asking for its window ids first; an action cannot.
+        for name in ["get_ui_tree", "screenshot", "verify_state", "wait_for", "run_subtask"] {
+            XCTAssertTrue(required(name).isDisjoint(with: ["target_pid", "target_window_id"]), name)
+        }
     }
 
     func testJevDecidePassesAllowedRisksAndForcesOCRNever() async throws {
@@ -556,6 +587,37 @@ final class NativeMCPTests: XCTestCase {
             XCTAssertTrue(result.content[0].text?.contains("human_activity") == true, "\(result.content[0].text ?? "")")
             XCTAssertEqual(state.actions.map(\.0), ["set"], "no key and no AXConfirm after the human took over")
         }
+    }
+
+    func testAnUnreadableWindowSaysWhetherTheScreenIsLocked() {
+        // Every window came back as "unavailable" while permissions were fine, and the caller had nothing to go on.
+        XCTAssertTrue(ComputerUseNativeHostBackend.unreadableWindowHint(isScreenLocked: true).contains("the screen is locked"))
+        XCTAssertFalse(ComputerUseNativeHostBackend.unreadableWindowHint(isScreenLocked: false).contains("locked"))
+    }
+
+    func testAValueIsNotSubmittedOnceTheCallerCancelled() async throws {
+        // Setting a value and pressing Enter are one call; the cancellation came between the two.
+        let state = NativeInputTestState()
+        let backend = semanticBackend { hooks in
+            hooks.settleWatcher = { _ in
+                NativeSettleWatcher(wait: { withUnsafeCurrentTask { $0?.cancel() }; return .init(settled: true, elapsedMilliseconds: 1) })
+            }
+            hooks.setValueByID = { _, _, _, _ in state.record("set", []); return .applied }
+            hooks.focusedTarget = { _ in true }
+            hooks.isFocusedElementByID = { _, _ in true }
+            hooks.pixelAction = { _, _, _ in state.record("key", []); return true }
+            hooks.semanticConfirmByID = { _, _ in state.record("confirm", []); return true }
+        }
+        let observed = await backend.invoke(name: "get_ui_tree", arguments: ["target_pid": 42, "target_window_id": 7, "ocr": "never"])
+        let token = try XCTUnwrap(try observation(observed)["state_token"] as? String)
+        let isError = await Task {
+            await backend.invoke(name: "set_value", arguments: [
+                "target_pid": 42, "target_window_id": 7, "expected_state_token": token,
+                "element_id": "ax_1", "value": "x", "submit_key": "ENTER",
+            ]).isError
+        }.value
+        XCTAssertTrue(isError)
+        XCTAssertEqual(state.actions.map(\.0), ["set"])
     }
 
     func testHumanActivityAfterFailedKeyPathBlocksAXConfirm() async throws {
@@ -821,7 +883,31 @@ final class NativeMCPTests: XCTestCase {
     func testSettleTreatsNoReactionWithinFirstWindowAsSettled() {
         let result = settle(notificationTimes: [])
         XCTAssertTrue(result.settled)
-        XCTAssertEqual(result.elapsedMilliseconds, 600)
+        XCTAssertEqual(result.elapsedMilliseconds, 350)
+    }
+
+    // Steps of a batch name their own element, so only the last one waits for the window to rest.
+    func testStepsBeforeTheLastOnlyWaitForTheReactionToStart() {
+        let quick = NativeSettle.$pace.withValue(.betweenSteps) { settle(notificationTimes: [0.005]) }
+        XCTAssertEqual(quick.elapsedMilliseconds, 35)
+        XCTAssertEqual(quick.effect, "ui_changed")
+        XCTAssertEqual(settle(notificationTimes: [0.005]).elapsedMilliseconds, 155)
+    }
+
+    // JSON 0 and 1 also bridge to Bool; refusing them broke every vertical scroll (delta_x 0), a
+    // zoom from the left or top edge, and max_image_dimension 0.
+    func testZeroAndOneAreNumbersNotBooleans() async throws {
+        let window = ComputerUseNativeWindow(target: .init(pid: 7, windowID: 9), title: "T", bounds: CGRect(x: 0, y: 0, width: 10, height: 10))
+        let image = try testCapture()
+        let backend = ComputerUseNativeHostBackend(hooks: .init(
+            listWindows: { _ in [window] }, observedUserActivity: { _ in .none }, accessibilityPermission: { true },
+            axTargetAvailable: { _ in true }, screenCapturePermission: { true }, capture: { _ in .success(image) }))
+        for (tool, extra) in [("screenshot", ["max_image_dimension": 0]), ("zoom", ["region": [0, 0, 1, 1]])] as [(String, [String: Any])] {
+            let json = try JSONSerialization.data(withJSONObject: extra.merging(["target_pid": 7, "target_window_id": 9]) { a, _ in a })
+            let arguments = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+            let result = await backend.invoke(name: tool, arguments: arguments)
+            XCTAssertFalse(result.isError, "\(tool): \(result.content.first?.text ?? "")")
+        }
     }
 
     func testSettleWaitsForQuietAfterBurst() {
@@ -1364,7 +1450,7 @@ final class NativeMCPTests: XCTestCase {
     func testAXWindowMergeUsesFallbacksOnlyWhenPrimaryIsEmpty() {
         // Some apps return an empty AXWindows list; fallbacks must not duplicate or replace real windows.
         let merged = ComputerUseNativeHostBackend.NativePlatform.mergeWindows(
-            primary: [] as [String], fallbacks: { ["main", "focused", "child", "main"] }, equal: ==)
+            primary: [] as [String], fallbacks: { ["main", "focused", "child", "main"] }, app: "app", equal: ==)
         XCTAssertEqual(merged, ["main", "focused", "child"])
         let primary = ComputerUseNativeHostBackend.NativePlatform.mergeWindows(
             primary: ["window"],
@@ -1372,8 +1458,19 @@ final class NativeMCPTests: XCTestCase {
                 XCTFail("fallbacks must not be read when primary is non-empty")
                 return ["main"]
             },
-            equal: ==)
+            app: "app", equal: ==)
         XCTAssertEqual(primary, ["window"])
+    }
+
+    func testAnAppIsNeverTakenForOneOfItsWindows() {
+        // With the screen locked a hidden Calculator lists itself as its window, under the same title. Keys were
+        // then looked for in its menu bar.
+        let locked = ComputerUseNativeHostBackend.NativePlatform.mergeWindows(
+            primary: ["app"], fallbacks: { ["app", "app"] }, app: "app", equal: ==)
+        XCTAssertEqual(locked, [])
+        let main = ComputerUseNativeHostBackend.NativePlatform.mergeWindows(
+            primary: ["app"], fallbacks: { ["app", "main"] }, app: "app", equal: ==)
+        XCTAssertEqual(main, ["main"])
     }
 
     func testListWindowsPIDFilterMatchesPostFilter() throws {

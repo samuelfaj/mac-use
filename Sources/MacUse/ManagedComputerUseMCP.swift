@@ -109,6 +109,7 @@ public struct ManagedComputerUseMCP: Sendable {
         "cursor_position",
         "list_windows",
         "get_ui_tree",
+        "wait_for",
         "jev_decide",
         "run_subtask",
         "doctor",
@@ -135,19 +136,20 @@ public struct ManagedComputerUseMCP: Sendable {
     static let recordedTools = Set(mutationTools + DesktopToolsBackend.mutationTools + InputToolsBackend.mutationTools
         + ChromeProfileComputerUseBackend.mutationTools)
 
-    /// Every name that can be called.
-    /// The order of work in a few lines; the skill carries the detail.
+    /// The order of work in a few lines, the fastest way first: some clients cut the end off. The skill carries the detail.
     static let instructions = [
         "mac-use drives macOS windows and Chrome tabs. Read the mac-use skill (skills/mac-use/SKILL.md) for the full rules.",
-        "1. Web pages: call browser_status. When state is connected, use browser_open and the browser_* tools: your own background tab, elements by ref. Finish with browser_close on the same connection and check its result.",
-        "2. Native windows: list_windows gives target_pid and target_window_id. Read with get_ui_tree and a query, so you get only the rows you need: - [ax_n] role \"title\".",
-        "3. Act on an element: click_element, set_value, click or type_text with element_id, passing the state token of the read it came from as expected_state_token. The id keeps meaning the element you read while the window changes. Use screenshot and pixel x,y only for what the tree does not show; x,y are pixels of the returned image (image_size).",
-        "4. Read the result. effect is ui_changed when the app was seen to react, otherwise unverified; ok alone only means the input was accepted. On unverified, read the window again before repeating anything, above all a toggle. run_steps acts and reads in one call.",
-        "5. Stay out of the user's way first: background tabs, Accessibility actions and background delivery never take focus, and a mutation yields with human_activity while the user is on the target. When no quiet route can do the work, retry with allow_while_user_active: true (and delivery_mode foreground or restore_window where needed) instead of stopping, then say what you interrupted. Never escalate when the user said not to interrupt them.",
-        "6. Close what you opened (tabs, sessions, recordings) on success and on failure, and report cleanup you could not verify. Keep what the user took over.",
-        "With OPENROUTER_API_KEY (or a Jev key), jev_decide, verify_state criteria and run_subtask give cheap typed decisions from nace-ai/drex-max-v2, with liquid/d1.3-ultra only as fallback; engine names the model that answered. Native jev_decide and verify_state also send the window screenshot unless it has a secure field. The screenshot shows what the window shows; field values are never sent as text, and the model never authorizes an action. cua_status reports cua Spaces for work that does not need the user's own apps.",
+        "1. For two or more clicks or fields, call run_subtask first: {goal, browser: true, url} for a page, {goal, target_app} for a window. A decision model does about one step per second, checks the result and returns the final screen; that is several times faster than deciding each step yourself. Put text to type in double quotes in the goal or in inputs, and pass allowed_risks when the user authorized a delete, send, purchase or close. When it stops, go on by hand from its screen.",
+        "2. Pages by hand: browser_open returns the page when it is ready, as rows: [ref] role \"name\". browser_click, browser_type and browser_act take the ref and answer with the rows that changed, so do not read the page again. query narrows any of them. browser_status is for when Chrome does not answer.",
+        "3. Windows by hand: get_ui_tree with target_app and a query gives - [ax_n] role \"title\". Act with element_id; click_element and set_value also take the state token of your latest result. An id keeps meaning the same element. Answers carry changes, or a screenshot when you work with x,y pixels.",
+        "4. Never sleep: wait_for returns as soon as a text shows or goes, the screen is still, or plain-language criteria hold. run_steps sends several known calls at once.",
+        "5. effect is ui_changed when the app was seen to react, otherwise unverified; ok alone only means the input was accepted. On unverified, look before repeating anything, above all a toggle.",
+        "6. Stay out of the user's way: background tabs, Accessibility actions and background delivery never take focus, and a mutation yields with human_activity while the user is on the target. When no quiet route can do the work, retry with allow_while_user_active: true instead of stopping, then say what you interrupted. Never escalate when the user said not to interrupt them.",
+        "7. Close what you opened (browser_close, sessions, recordings) on success and on failure, and report cleanup you could not verify.",
+        "The decision model runs on OpenRouter and needs OPENROUTER_API_KEY. It is sent what the window or page shows, never secret_inputs or password fields.",
     ].joined(separator: "\n")
 
+    /// Every name that can be called.
     public static var callableToolNames: [String] {
         observationTools + mutationTools + ChromeProfileComputerUseBackend.tools
             + desktopTools + inputTools + sessionTools + ["run_steps"]
@@ -173,6 +175,7 @@ public struct ManagedComputerUseMCP: Sendable {
     private let input: any ComputerUseToolBackend
     private let sessions: SessionToolsBackend
     private let stopRequestCount: @Sendable () -> Int
+    private let appWindows: @Sendable (String) -> [ComputerUseNativeWindow]
 
     public init(
         queue: ComputerUseHostQueue = .shared,
@@ -189,6 +192,9 @@ public struct ManagedComputerUseMCP: Sendable {
         sessions: SessionToolsBackend = .shared,
         stopRequestCount: @escaping @Sendable () -> Int = {
             ComputerUseNativeHostBackend.NativePlatform.stopRequestCount()
+        },
+        appWindows: @escaping @Sendable (String) -> [ComputerUseNativeWindow] = {
+            ComputerUseNativeHostBackend.NativePlatform.windows(ofApp: $0)
         }
     ) {
         self.queue = queue
@@ -202,6 +208,7 @@ public struct ManagedComputerUseMCP: Sendable {
         self.input = input
         self.sessions = sessions
         self.stopRequestCount = stopRequestCount
+        self.appWindows = appWindows
         let replay = self
         sessions.replayDispatcher = { name, arguments in
             await replay.replayCall(name: name, arguments: arguments)
@@ -294,8 +301,26 @@ public struct ManagedComputerUseMCP: Sendable {
                 let result = ComputerUseToolResult(text: refusal, isError: true)
                 return reply(id: id, result: ["content": result.jsonContent(), "isError": true])
             }
-            if name == "run_steps" {
-                let result = await runSteps(arguments)
+            if name == "run_steps" || name == "wait_for" {
+                let result = name == "run_steps" ? await runSteps(arguments) : await waitFor(arguments)
+                return reply(id: id, result: ["content": result.jsonContent(), "isError": result.isError])
+            }
+            // Its front window is meant; the reply names it, so the next call can address it exactly.
+            if Self.appTools.contains(name), let app = arguments["target_app"] as? String, arguments["target_window_id"] == nil {
+                let windows = appWindows(app)
+                var result: ComputerUseToolResult
+                if let window = windows.first {
+                    var exact = arguments
+                    exact["target_app"] = nil
+                    exact["target_pid"] = Int(window.target.pid)
+                    exact["target_window_id"] = Int(window.target.windowID)
+                    result = await replayCall(name: name, arguments: exact)
+                    let others = windows.dropFirst().prefix(10).map { "\($0.target.windowID) \"\($0.title)\"" }
+                    if !others.isEmpty { result.content.append(.text("other windows of this app (pid \(window.target.pid)): " + others.joined(separator: ", "))) }
+                } else {
+                    result = await backend.invoke(name: "list_windows", arguments: ["target_app": app])
+                    result = ComputerUseToolResult(text: result.content.last?.text ?? "No window of \(app) now.", isError: true)
+                }
                 return reply(id: id, result: ["content": result.jsonContent(), "isError": result.isError])
             }
             if Self.sessionTools.contains(name) {
@@ -319,7 +344,12 @@ public struct ManagedComputerUseMCP: Sendable {
                 }
             }
             if ChromeProfileComputerUseBackend.tools.contains(name) {
-                let result = await recorded(name, arguments) { await browser.invoke(name: name, arguments: arguments.filter { $0.key != "session" }) }
+                var result = await recorded(name, arguments) { await browser.invoke(name: name, arguments: arguments.filter { $0.key != "session" }) }
+                if !result.isError, let query = arguments["query"] as? String, result.content.first?.text?.contains(Self.noPageRow) == true,
+                   let page = Self.object(await browser.invoke(name: "browser_snapshot", arguments: ["elements": false, "peek": true, "deliver": true, "limit": 200_000])), let rows = page["rows"] as? String,
+                   let closest = await closestRows(to: query, in: rows.components(separatedBy: "\n")) {
+                    result.content[0] = .text(result.content[0].text!.replacingOccurrences(of: Self.noPageRow, with: closest))
+                }
                 return reply(id: id, result: ["content": result.jsonContent(), "isError": result.isError])
             }
             if name == "cua_status" {
@@ -329,10 +359,15 @@ public struct ManagedComputerUseMCP: Sendable {
             let kind: ComputerUseHostQueue.Kind = Self.mutationTools.contains(name) ? .mutation : .observation
             let targetPID = Self.targetPID(from: arguments)
             if name == "run_subtask" {
-                guard let target = ComputerUseNativeHostBackend.exactInt32(arguments["target_pid"]),
-                      let window = ComputerUseNativeHostBackend.exactUInt32(arguments["target_window_id"]),
-                      target > 0, window > 0 else {
-                    return errorReply(id: id, code: -32602, message: "target_pid and target_window_id are required")
+                let began = DispatchTime.now()
+                let target = ComputerUseNativeHostBackend.exactInt32(arguments["target_pid"]).flatMap { pid in
+                    ComputerUseNativeHostBackend.exactUInt32(arguments["target_window_id"]).flatMap { window in
+                        pid > 0 && window > 0 ? ComputerUseNativeHostTarget(pid: pid, windowID: window) : nil
+                    }
+                }
+                let inBrowser = arguments["browser"] as? Bool == true
+                guard inBrowser != (target != nil) else {
+                    return errorReply(id: id, code: -32602, message: "give either browser: true, or target_app, or target_pid and target_window_id")
                 }
                 let subtask: Subtask
                 do {
@@ -347,9 +382,22 @@ public struct ManagedComputerUseMCP: Sendable {
                         text: "run_subtask needs OPENROUTER_API_KEY or a Jev key; use jev_decide for LLM-driven steps", isError: true)
                     return reply(id: id, result: ["content": result.jsonContent(), "isError": true])
                 }
-                let output = await SubtaskRunner(backend: backend, transport: jevTransport, queue: queue).run(
-                    target: ComputerUseNativeHostTarget(pid: target, windowID: window), subtask: subtask,
-                    dryRun: subtask.dryRun, logPath: arguments["log_path"] as? String)
+                var tabOpenedBefore: String?
+                if inBrowser, let url = arguments["url"] {
+                    let opened = await browser.invoke(name: "browser_open", arguments: ["url": url, "elements": false])
+                    guard !opened.isError else { return reply(id: id, result: ["content": opened.jsonContent(), "isError": true]) }
+                    tabOpenedBefore = Self.object(opened)?["tab_opened"] as? String
+                }
+                let backend = backend, queue = queue
+                var output = await SubtaskRunner(
+                    backend: backend, browser: browser, transport: jevTransport, queue: queue,
+                    image: target.map { target in { @Sendable in
+                        (try? await queue.withExclusive(kind: .observation, targetPID: target.pid) {
+                            await DecisionImage.capture(backend, pid: target.pid, windowID: target.windowID)
+                        }) ?? (nil, "capture_unavailable")
+                    } }
+                ).run(target: target, subtask: subtask, dryRun: subtask.dryRun, logPath: arguments["log_path"] as? String, since: began)
+                if output["tab_opened"] == nil { output["tab_opened"] = tabOpenedBefore }
                 let result = ComputerUseToolResult(text: encode(output) ?? "{}")
                 return reply(id: id, result: ["content": result.jsonContent(), "isError": false])
             }
@@ -391,7 +439,8 @@ public struct ManagedComputerUseMCP: Sendable {
                 }
                 do {
                     let observation = try await queue.withExclusive(kind: .observation, targetPID: targetPID) {
-                        if browserMode { return await browser.invoke(name: "browser_snapshot", arguments: [:]) }
+                        // The caller gets advice and not the page, so nothing on it counts as told.
+                        if browserMode { return await browser.invoke(name: "browser_snapshot", arguments: ["elements": true, "peek": true, "deliver": true]) }
                         return await backend.invoke(name: "get_ui_tree", arguments: arguments.merging(["ocr": "never"]) { _, new in new })
                     }
                     guard !observation.isError, let text = observation.content.first?.text else {
@@ -410,7 +459,6 @@ public struct ManagedComputerUseMCP: Sendable {
                         } else {
                             proposal = try jev.localBrowserFallback(snapshot: snapshot, allowedRisks: allowedRisks)
                         }
-                        proposal["state_token"] = snapshot["state_token"]
                         outputFromModel = proposal
                     } else if jevAvailable() {
                         var image: JevDecision.ImageSource?
@@ -447,10 +495,26 @@ public struct ManagedComputerUseMCP: Sendable {
                 var result = try await queue.withExclusive(kind: kind, targetPID: targetPID) {
                     await recorded(name, arguments) { await backend.invoke(name: name, arguments: arguments) }
                 }
+                // Only a query that finds nothing on screen pays for the rows scrolled out of view.
+                if name == "get_ui_tree", !result.isError, let text = result.content.first?.text,
+                   UITreeRows.missesHiddenRows(result: text, query: arguments["query"] as? String) {
+                    result = try await queue.withExclusive(kind: kind, targetPID: targetPID) {
+                        await ComputerUseNativeHostBackend.NativePlatform.$rowNeedles.withValue(UITreeRows.needles(arguments["query"] as? String)) {
+                            await backend.invoke(name: name, arguments: arguments.merging(["ocr": "never"]) { _, new in new })
+                        }
+                    }
+                }
                 // Callers read rows; the tools inside this server that parse the tree ask the backend directly.
                 if name == "get_ui_tree", !result.isError, arguments["format"] as? String != "json", let text = result.content.first?.text {
                     let limit = (arguments["max_elements"] as? NSNumber)?.intValue ?? UITreeRows.defaultMaxElements
-                    result.content[0] = .text(UITreeRows.rewrite(result: text, maxElements: limit, query: arguments["query"] as? String))
+                    var rows = UITreeRows.rewrite(result: text, maxElements: limit, query: arguments["query"] as? String,
+                                                  actionsOf: Self.actionReader(arguments))
+                    if rows.contains("… " + UITreeRows.noMatch), let query = arguments["query"] as? String, let tree = UITreeRows.tree(in: text),
+                       let all = UITreeRows.render(tree: String(tree), maxElements: UITreeRows.maximumElements),
+                       let closest = await closestRows(to: query, in: all.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }) {
+                        rows = rows.replacingOccurrences(of: UITreeRows.noMatch, with: closest)
+                    }
+                    result.content[0] = .text(rows)
                 }
                 if ["get_ui_tree", "screenshot", "doctor"].contains(name), let hint = Self.browserToolsHint(pid: targetPID) {
                     result.content.append(.text(hint))
@@ -469,12 +533,139 @@ public struct ManagedComputerUseMCP: Sendable {
         }
     }
 
+    /// What the extension answers a query that found nothing with.
+    static let noPageRow = "no row matches the query"
+
+    private static func object(_ result: ComputerUseToolResult) -> [String: Any]? {
+        guard !result.isError, let text = result.content.first?.text else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+    }
+
+    /// A query that no row contains, tried by its meaning: the caller asked for "Save" and the button says "Salvar".
+    private func closestRows(to query: String, in rows: [String]) async -> String? {
+        guard jevAvailable(), let found = try? await jev.find(query, in: rows.map(UITreeRows.withoutValue)), !found.indices.isEmpty else { return nil }
+        return "no row contains the query; closest in meaning, chosen by \(found.engine ?? "the decision model"):\n"
+            + found.indices.map { rows[$0] }.joined(separator: "\n")
+    }
+
+    /// Looks until the conditions hold, then returns what changed since the caller last read the window or page.
+    private func waitFor(_ arguments: [String: Any]) async -> ComputerUseToolResult {
+        let stops = stopRequestCount()
+        let stillness = WaitFor.Stillness()
+        let criteria = arguments["criteria"] as? [String]
+        let inBrowser = arguments["browser"] as? Bool == true
+        let app = arguments["target_window_id"] == nil ? arguments["target_app"] as? String : nil
+        var target = ComputerUseNativeHostBackend.exactInt32(arguments["target_pid"]).flatMap { pid in
+            ComputerUseNativeHostBackend.exactUInt32(arguments["target_window_id"]).map { ComputerUseNativeHostTarget(pid: pid, windowID: $0) }
+        }
+        let before = target.flatMap { NativeSnapshotStore.shared.tree(target: $0, token: nil) }
+        // Coming back a moment early shows the caller the screen; not coming back costs the whole wait.
+        // Before the thing happens the model answers under 0.05, so even odds are already a yes.
+        func likely(_ check: [String: Any]) -> Bool { (check["probability"] as? Double ?? 0) >= 0.5 }
+
+        func page() async throws -> WaitFor.Look {
+            let reply = await browser.invoke(name: "browser_snapshot", arguments: ["peek": true, "limit": criteria == nil ? 200_000 : 150_000, "elements": criteria != nil, "wait_seconds": WaitFor.lookSeconds])
+            if reply.isError, reply.content.first?.text?.contains("timed out") == true { return .init(unmet: ["an answer from Chrome"]) }
+            guard let page = Self.object(reply) else { throw WaitFor.Failure(description: reply.content.first?.text ?? "the page could not be read") }
+            if let dialog = page["dialog"] as? [String: Any] { return .init(unmet: ["dialog"], ended: "a JavaScript dialog is open: \(dialog["message"] ?? "")") }
+            let rows = page["rows"] as? String ?? "", title = page["title"] as? String ?? ""
+            var unmet = WaitFor.unmet(rows: rows, title: title, url: page["url"] as? String ?? "", arguments)
+            if arguments["stable"] as? Bool == true, !stillness.holds(rows) { unmet.append("stable") }
+            guard unmet.isEmpty, let criteria else { return .init(unmet: unmet) }
+            let elements = (page["elements"] as? [[String: Any]] ?? []).compactMap { item in (item["role"] as? String).flatMap { role in (item["name"] as? String).map { (role: role, label: $0) } } }
+            let checks: [[String: Any]]
+            do {
+                checks = try await jev.verify(criteria: criteria, title: title, labels: elements,
+                                              text: rows.components(separatedBy: "\n").filter { !$0.hasPrefix("[") }, available: jevAvailable())
+            } catch let error as JevDecisionError {
+                // The next look may get one; a refusal stays what it is.
+                if case .rejected = error { throw error }
+                return .init(unmet: ["an answer from the decision model: \(error)"])
+            }
+            return .init(unmet: checks.filter { !likely($0) }.compactMap { $0["criterion"] as? String })
+        }
+        func window() async throws -> WaitFor.Look {
+            if let app {
+                let wanted = arguments["title_contains"] as? String
+                target = appWindows(app).first { window in wanted.map { window.title.contains($0) } ?? true }?.target
+            }
+            let closing = arguments["window_exists"] as? Bool == false
+            guard let target else { return .init(unmet: closing ? [] : ["window of \(app ?? "the target")"]) }
+            let address: [String: Any] = ["target_pid": Int(target.pid), "target_window_id": Int(target.windowID)]
+            func check(_ expect: [String: Any]) async throws -> [String] {
+                let reply = try await queue.withExclusive(kind: .observation, targetPID: target.pid) {
+                    await input.invoke(name: "verify_state", arguments: address.merging(["expect": expect]) { old, _ in old })
+                }
+                guard let checks = Self.object(reply)?["checks"] as? [[String: Any]] else { throw WaitFor.Failure(description: reply.content.first?.text ?? "the window could not be read") }
+                return checks.filter { $0["result"] as? String != "pass" && !likely($0) }.compactMap { $0["check"] as? String ?? $0["criterion"] as? String }
+            }
+            var unmet = try await check(arguments.filter { ["text", "text_gone", "title_contains"].contains($0.key) && !closing }
+                .merging(["window_exists": !closing]) { old, _ in old })
+            if unmet.contains("window_exists"), !closing, app == nil { return .init(unmet: unmet, ended: "the window is gone") }
+            if arguments["stable"] as? Bool == true, !closing {
+                let read = try await queue.withExclusive(kind: .observation, targetPID: target.pid) {
+                    await backend.invoke(name: "get_ui_tree", arguments: address.merging(["ocr": "never"]) { old, _ in old })
+                }
+                if !stillness.holds(read.content.first?.text.flatMap { UITreeRows.tree(in: $0).map(String.init) } ?? "") { unmet.append("stable") }
+            }
+            if unmet.isEmpty, let criteria, !closing { unmet = try await check(["criteria": criteria]) }
+            return .init(unmet: unmet)
+        }
+
+        do {
+            let seconds = try WaitFor.seconds(arguments)
+            guard inBrowser || app != nil || target != nil else { throw WaitFor.Failure(description: "give browser: true, target_app, or target_pid and target_window_id") }
+            if let criteria = arguments["criteria"] {
+                guard let criteria = criteria as? [String], (1...8).contains(criteria.count), criteria.allSatisfy({ !$0.isEmpty && $0.count <= 200 }) else {
+                    throw WaitFor.Failure(description: "criteria must be 1-8 nonempty strings of at most 200 characters")
+                }
+                guard jevAvailable() else { throw WaitFor.Failure(description: "criteria need OPENROUTER_API_KEY or a Jev key; wait for text, text_gone, title_contains or stable instead") }
+            }
+            let answerBy = DispatchTime.now().uptimeNanoseconds + UInt64(WaitFor.answerSeconds * 1_000_000_000)
+            let (found, waited) = try await TypeSafeJevTransport.$deadline.withValue(answerBy) {
+                try await WaitFor.poll(seconds: seconds, every: criteria == nil ? 0.3 : 1,
+                                       stopped: { stopRequestCount() != stops }, look: inBrowser ? page : window)
+            }
+            var header: [String: Any] = ["met": found.unmet.isEmpty, "waited_ms": waited]
+            if !found.unmet.isEmpty { header["unmet"] = found.unmet }
+            if let ended = found.ended { header["reason"] = ended }
+            var shown = ""
+            if inBrowser {
+                shown = await browser.invoke(name: "browser_snapshot", arguments: ["changes": true, "wait_seconds": WaitFor.lookSeconds]).content.first?.text ?? ""
+            } else if let target {
+                let address: [String: Any] = ["target_pid": Int(target.pid), "target_window_id": Int(target.windowID), "ocr": "never"]
+                let read = try await queue.withExclusive(kind: .observation, targetPID: target.pid) { await backend.invoke(name: "get_ui_tree", arguments: address) }
+                if !read.isError, let text = read.content.first?.text, let tree = UITreeRows.tree(in: text),
+                   let window = try? JSONSerialization.jsonObject(with: Data(text.prefix { $0 != "\n" }.utf8)) as? [String: Any] {
+                    header.merge(window.filter { ["target_pid", "target_window_id", "state_token"].contains($0.key) }) { old, _ in old }
+                    shown = before.flatMap { UITreeRows.changes(from: $0, to: String(tree)) }.map { "changes:\n" + $0 }
+                        ?? "ui_tree:\n" + (UITreeRows.render(tree: String(tree), maxElements: 80) ?? "")
+                }
+            }
+            return ComputerUseToolResult(text: (encode(header) ?? "{}") + "\n" + shown)
+        } catch { return ComputerUseToolResult(text: String(describing: error), isError: true) }
+    }
+
+    /// Reads the actions of an element of the tree just delivered; nil when that tree is not a live window's.
+    private static func actionReader(_ arguments: [String: Any]) -> ((String) -> [String])? {
+        guard let pid = targetPID(from: arguments), let window = ComputerUseNativeHostBackend.exactUInt32(arguments["target_window_id"]) else { return nil }
+        let elements = NativeSnapshotStore.shared.deliveredElements(target: .init(pid: pid, windowID: window))
+        guard !elements.isEmpty else { return nil }
+        return { id in
+            guard let element = NativeElementID.index(id).flatMap({ elements[$0] }) else { return [] }
+            return ComputerUseNativeHostBackend.NativePlatform.actionNames(of: element)
+        }
+    }
+
     /// An argument that is dropped in silence looks like it was honored (a screenshot `width` was).
     static func unknownArgument(name: String, arguments: [String: Any]) -> String? {
         guard let properties = inputSchema(for: name)["properties"] as? [String: Any] else { return nil }
         guard let unknown = arguments.keys.sorted().first(where: { properties[$0] == nil && $0 != "session" }) else { return nil }
         return "unknown argument: \(unknown); accepted: \(properties.keys.sorted().joined(separator: ", "))"
     }
+
+    /// Reads that take the name of an app in place of a window id.
+    static let appTools: Set<String> = [screenshotTool, "get_ui_tree", "verify_state", "wait_for", "jev_decide", "run_subtask", "doctor"]
 
     static let maximumSteps = 32
 
@@ -485,6 +676,7 @@ public struct ManagedComputerUseMCP: Sendable {
             return ComputerUseToolResult(text: "steps must be 1 to \(Self.maximumSteps) objects of {tool, arguments}", isError: true)
         }
         var results: [[String: Any]] = []
+        var images: [ComputerUseContentPart] = []
         var failed: Int?
         let initialStopRequests = stopRequestCount()
         for (index, step) in steps.enumerated() {
@@ -499,9 +691,13 @@ public struct ManagedComputerUseMCP: Sendable {
                 failed = index
                 break
             }
-            let result = await replayCall(name: tool, arguments: step["arguments"] as? [String: Any] ?? [:])
+            let last = index + 1 == steps.count
+            let result = await NativeSettle.$pace.withValue(!last ? .betweenSteps : arguments["observe"] == nil ? .full : .beforeRead) {
+                await replayCall(name: tool, arguments: step["arguments"] as? [String: Any] ?? [:])
+            }
             let text = result.content.compactMap(\.text).joined(separator: "\n")
-            results.append(["tool": tool, "ok": !result.isError, "text": String(text.prefix(1200))])
+            results.append(["tool": tool, "ok": !result.isError, "text": String(text.prefix(last ? 6_000 : 1_200))])
+            images = result.content.filter { $0.type == "image" }
             if result.isError { failed = index; break }
         }
         var output: [String: Any] = ["completed": failed ?? steps.count, "total": steps.count, "results": results]
@@ -510,7 +706,7 @@ public struct ManagedComputerUseMCP: Sendable {
             let read = await replayCall(name: "get_ui_tree", arguments: observe.merging(["ocr": "never"]) { current, _ in current })
             output["observation"] = read.content.compactMap(\.text).joined(separator: "\n")
         }
-        return ComputerUseToolResult(text: encode(output) ?? "{}", isError: failed != nil)
+        return ComputerUseToolResult(content: [.text(encode(output) ?? "{}")] + images, isError: failed != nil)
     }
 
     public static func toolCatalog() -> [[String: Any]] {
@@ -531,7 +727,7 @@ public struct ManagedComputerUseMCP: Sendable {
     private static func description(for name: String) -> String {
         switch name {
         case screenshotTool:
-            return "Capture the exact target window, scaled to max_image_dimension on its long edge. The result states image_size; click coordinates are pixels of that image, top-left origin."
+            return "Capture the target window, scaled to max_image_dimension on its long edge. The result states image_size; click coordinates are pixels of that image, top-left origin."
         case "zoom":
             return "Return an exact integral pixel crop from the target window; crop coordinates and returned image coordinates use a top-left origin."
         case leftClickTool:
@@ -549,27 +745,29 @@ public struct ManagedComputerUseMCP: Sendable {
         case "cursor_position":
             return "Read the current pointer position."
         case "list_windows":
-            return "List on-screen windows, optionally filtered by bundle id."
+            return "List on-screen windows, optionally of one app (target_app: name or bundle id). Not needed before a read: those take target_app themselves."
         case "get_ui_tree":
-            return "Accessibility tree for a window, one row per element: - [ax_<n>] role \"title\" (description) = \"value\". Use the ax_<n> id with click_element, set_value, click or type_text; it keeps meaning the element you read even if the window changes. Returns max_elements rows (default \(UITreeRows.defaultMaxElements)); pass query to read only what you need. Optional ocr auto, always or never (needs Screen Recording) appends an \"ocr:\" line. Contains private screen text; use jev_decide for redacted decision-model guidance."
+            return "Accessibility tree for a window, one row per element: - [ax_<n>] role \"title\" (description) = \"value\". target_app alone is enough to read an app's front window. Use the ax_<n> id with click, type_text, press_key, click_element or set_value; it keeps meaning the element you read even if the window changes. Returns max_elements rows (default \(UITreeRows.defaultMaxElements)); pass query to read only what you need. Optional ocr auto, always or never (needs Screen Recording) appends an \"ocr:\" line. Contains private screen text."
+        case "wait_for":
+            return "Wait until a condition holds in a window or, with browser:true, in the owned Chrome tab, then return what changed since your last read. Use it instead of sleeping. All given conditions must hold together; timeout_seconds 0 checks once. met is false when the time ran out."
         case "jev_decide":
-            return "Prefer this cheap decision-model step over reading screenshots yourself. browser:true observes the owned Chrome tab without target_pid/window, sends labels only and proposes browser_act click only, with ref and state_token; never fill. Native mode needs target_pid and target_window_id and sends filtered labels plus the window screenshot (1024 px; none with a secure field; see image_attached). With a key, ask nace-ai/drex-max-v2 (liquid/d1.3-ultra on fallback; see engine and fallback_reason) for one semantic action, WAIT, DONE, NEEDS_AGENT or BLOCKED, plus runner-up alternatives, risk signals and a BLOCKED reason for the session LLM to weigh. Without a key, return unambiguous labeled candidates for the session LLM to decide; no model call. Neither path posts input. The returned token is checked again before native mutation; labels, goal text and screenshots may contain private information."
+            return "Ask the decision model for one next step without taking it; run_subtask also takes it and goes on. browser:true looks at the owned Chrome tab and proposes a control by ref. Native mode needs a window and sends filtered labels plus a window screenshot (1024 px; none with a password field; see image_attached). With a key, nace-ai/drex-max-v2 (liquid/d1.3-ultra on fallback; see engine and fallback_reason) answers with one action, WAIT, DONE, NEEDS_AGENT or BLOCKED, plus runner-up alternatives, risk signals and a BLOCKED reason. Without a key, returns unambiguous labeled candidates for you to decide. Neither path posts input."
         case "run_subtask":
-            return "Requires OPENROUTER_API_KEY or a Jev key. Run a bounded loop (max_actions) that observes the window, asks the decision model (nace-ai/drex-max-v2, liquid/d1.3-ultra on fallback; no screenshot) for one semantic step (CLICK, SET_VALUE, HOTKEY, WAIT, DONE, BLOCKED or NEEDS_INPUT), executes it natively and reobserves. Literal text comes only from inputs; secret_inputs are typed but never sent to the model or returned. Risky controls (delete, send, purchase, close) are withheld unless in allowed_risks. Stops with SUBTASK_COMPLETE, BLOCKED, NEEDS_INPUT, NEEDS_AGENT or DRY_RUN; stops on human activity. Pressing Esc twice within 1 s stops it before the next step."
+            return "Use this first for anything of two or more steps in one window or Chrome tab. Give the goal and where: target_app (or target_pid and target_window_id), or browser:true with an optional url. A fast decision model (nace-ai/drex-max-v2, liquid/d1.3-ultra on fallback; needs OPENROUTER_API_KEY or a Jev key) reads the screen, presses and fills one step after another at about a second each, checks that the goal is reached and returns the final screen, so you need not read it again. Literal text comes only from inputs or from double quotes in the goal; secret_inputs are typed but never sent to the model or returned. Risky controls (delete, send, purchase, close) are withheld unless in allowed_risks. Ends with SUBTASK_COMPLETE, BLOCKED, NEEDS_INPUT, NEEDS_AGENT or DRY_RUN and a reason; go on from its screen with the other tools. The text on the screen, field values and, when that leaves it stuck, a window screenshot (never with a password field) are sent to the model. Stops on human activity, when Esc is pressed twice within 1 s, and after \(Int(SubtaskRunner.maximumSeconds)) s; call it again to go on."
         case "click_element":
-            return "Press an AX element in the exact background target, by element_id (ax_<n> from the get_ui_tree of the observation whose token is passed) or by role and label."
+            return "Press an AX element in the exact background target, by element_id (ax_<n> of any read, with your latest state token) or by role and label; a row or cell of a list is selected. Returns the rows that changed."
         case "set_value":
-            return "Set the AX value of the unique element with this role and label in the exact background target: text for fields and combo boxes, a number for sliders, 0/1 for checkboxes, or an item title for AXPopUpButton (opened and pressed via AX). Optional submit_key ENTER or TAB is posted only if the exact window is already focused (ENTER falls back to AXConfirm). Waits for the UI to settle and returns a fresh observation with settle_ms and settled."
+            return "Set the AX value of the unique element with this role and label in the exact background target: text for fields and combo boxes, a number for sliders, 0/1 for checkboxes, or an item title for AXPopUpButton (opened and pressed via AX). Optional submit_key ENTER or TAB is posted only if the exact window is already focused (ENTER falls back to AXConfirm). Waits for the UI to settle and returns the rows that changed and a fresh state token."
         case "menu_shortcut":
-            return "Press the enabled menu bar item bound to a keyboard chord such as MOD+S (MOD=Cmd, CTRL, ALT, SHIFT) via AX, without focusing the window. MOD+A in a focused text field selects all text. Fails with \"no enabled menu item has this shortcut\". Returns a fresh observation with settle_ms and settled."
+            return "Press the enabled menu bar item bound to a keyboard chord such as MOD+S (MOD=Cmd, CTRL, ALT, SHIFT) via AX, without focusing the window. MOD+A in a focused text field selects all text. Fails with \"no enabled menu item has this shortcut\". Returns the rows that changed and a fresh state token."
         case "restore_window":
             return "Explicitly restore and focus the exact PID/window; requires its fresh state token and returns a new observation. Use that new token for subsequent actions."
         case "browser_open":
-            return "Open an HTTP(S) URL in a new background tab in the connected Chrome profile, kept rendering while it stays in the background (Chrome shows its debugging bar until browser_close). Always call browser_close on this same connection when finished or on error, before another open."
+            return "Open an HTTP(S) URL in your own background tab of the connected Chrome profile and return the page once it is ready, as rows: text as it is, controls as [ref] role \"name\" = \"value\". Refs stay valid while the page does. Opening again reuses the tab, unless the user took it. Call browser_close on this same connection when finished or on error (Chrome shows its debugging bar until then)."
         case "browser_snapshot":
-            return "Read the owned Chrome background tab and obtain fresh element refs; may contain private page text. Pass query to get only the controls you need."
+            return "Read the whole page in the owned Chrome background tab, or only the rows that match query. Not needed after an action, which already returns what changed. May contain private page text."
         case "browser_act":
-            return "Click, fill, type or scroll in the owned background tab using a fresh snapshot ref. Yields with human_activity if the user selects the tab; confirm consequential actions."
+            return "Click, fill (replaces the value; also picks a select option by text), type or scroll in the owned background tab by ref, with DOM events. Waits for the page to settle and returns the rows that changed. Yields with human_activity if the user selects the tab; confirm consequential actions."
         case "browser_close":
             return "Release the session and best-effort close its tab if it remains inactive and has not been selected by the user. Check closed separately from released, then verify browser_status; release alone is not proof of removal. Chrome cannot make this activity check and removal atomic, so a selection racing with removal may still be closed."
         case "browser_status":
@@ -577,7 +775,7 @@ public struct ManagedComputerUseMCP: Sendable {
         case "doctor":
             return "Permission and native-backend diagnostics."
         case "run_steps":
-            return "Run up to \(maximumSteps) tool calls in order in one round trip, stopping at the first that fails, then optionally read the window once (observe: the arguments of get_ui_tree). Use it to act and re-read together: steps:[{tool, arguments}]. Step results are text; a step cannot be run_steps, run_subtask or replay_trajectory. Pressing Esc twice within 1 s stops it before the next step."
+            return "Run up to \(maximumSteps) tool calls you already know in order in one round trip, stopping at the first that fails: steps:[{tool, arguments}]. The last step returns what all of them changed, or its image; observe adds one get_ui_tree read with those arguments. A step cannot be run_steps, run_subtask or replay_trajectory. Pressing Esc twice within 1 s stops it before the next step."
         case "cua_status":
             return "Read-only: report whether the cua CLI is installed and which cua Spaces are registered. When available, prefer a Space via the cua MCP server for tasks that do not need the user's real apps or sessions."
         default:
@@ -587,8 +785,18 @@ public struct ManagedComputerUseMCP: Sendable {
     }
 
     private static func inputSchema(for name: String) -> [String: Any] {
+        var schema = exactSchema(for: name)
+        guard appTools.contains(name) else { return schema }
+        var properties = schema["properties"] as? [String: Any] ?? [:]
+        properties["target_app"] = ["type": "string", "description": "App name or bundle id. Enough by itself: its front window is meant, and the reply gives target_pid and target_window_id."]
+        schema["properties"] = properties
+        schema["required"] = (schema["required"] as? [String] ?? []).filter { !["target_pid", "target_window_id"].contains($0) }
+        return schema
+    }
+
+    private static func exactSchema(for name: String) -> [String: Any] {
         var targeting: [String: Any] = [
-            "target_app": ["type": "string"],
+            "target_app": ["type": "string", "description": "App name or bundle id the window must belong to."],
             "target_pid": ["type": "integer"],
             "target_window_id": ["type": "integer"],
             "expected_state_token": ["type": "string"],
@@ -602,18 +810,19 @@ public struct ManagedComputerUseMCP: Sendable {
         }
         switch name {
         case "browser_open":
-            return ["type": "object", "properties": ["url": ["type": "string"]], "required": ["url"]]
+            return ["type": "object", "properties": ["url": ["type": "string"], "query": ChromeProfileComputerUseBackend.afterQuery], "required": ["url"]]
         case "browser_act":
             return ["type": "object", "properties": [
                 "action": ["type": "string", "enum": ["click", "fill", "type", "scroll"]],
                 "ref": ["type": "string"], "text": ["type": "string"],
                 "delta_x": ["type": "number"], "delta_y": ["type": "number"],
+                "query": ChromeProfileComputerUseBackend.afterQuery,
                 "allow_while_user_active": ChromeProfileComputerUseBackend.allowWhileUserActive,
             ], "required": ["action"]]
         case "browser_snapshot":
             return ["type": "object", "properties": [
                 "allow_while_user_active": ChromeProfileComputerUseBackend.allowWhileUserActive,
-                "query": ["type": "string", "description": "Case-insensitive substring of an element's role, name or value; a|b for alternatives. Returns only matching elements and leaves the page text out."],
+                "query": ["type": "string", "description": "Case-insensitive part of a row: text, or a control's role, name or value; a|b for alternatives. Returns only the matching rows, with where links go. When no row contains it, the decision model looks for the closest in meaning."],
             ]]
         case "browser_close", "browser_status", "cua_status":
             return ["type": "object", "properties": [String: Any]()]
@@ -653,7 +862,7 @@ public struct ManagedComputerUseMCP: Sendable {
                 "properties": targeting.merging([
                     "role": ["type": "string"],
                     "label": ["type": "string"],
-                    "element_id": ["type": "string", "description": "ax_<n> id from get_ui_tree of the observation whose token is passed; use instead of role+label."],
+                    "element_id": ["type": "string", "description": "ax_<n> id from any read of this window; use instead of role+label."],
                 ]) { _, new in new },
                 "required": ["target_pid", "target_window_id", "expected_state_token"],
             ]
@@ -663,7 +872,7 @@ public struct ManagedComputerUseMCP: Sendable {
                 "properties": targeting.merging([
                     "role": ["type": "string"],
                     "label": ["type": "string"],
-                    "element_id": ["type": "string", "description": "ax_<n> id from get_ui_tree of the observation whose token is passed; use instead of role+label."],
+                    "element_id": ["type": "string", "description": "ax_<n> id from any read of this window; use instead of role+label."],
                     "value": ["type": "string"],
                     "submit_key": ["type": "string", "enum": ["ENTER", "TAB"]],
                     "allowed_risks": ["type": "array", "items": ["type": "string", "enum": ["delete", "send", "purchase", "close"]], "description": "When present, refuse a menu item whose title names a risk category not listed."],
@@ -731,7 +940,7 @@ public struct ManagedComputerUseMCP: Sendable {
             return [
                 "type": "object",
                 "properties": targeting.merging([
-                    "browser": ["type": "boolean", "default": false, "description": "Use the owned Chrome tab DOM snapshot; native target not needed. Proposals click only."],
+                    "browser": ["type": "boolean", "default": false, "description": "Look at the owned Chrome tab instead of a window. Proposes clicks only."],
                     "goal": ["type": "string", "description": "Original user goal; sanitized before sending to the decision model."],
                     "allowed_risks": ["type": "array", "items": ["type": "string", "enum": ["delete", "send", "purchase", "close"]], "description": "Risk categories of controls the goal explicitly authorizes; other risky controls are withheld."],
                     "min_confidence": ["type": "number", "description": "0-1; below this the model's answer returns NEEDS_AGENT."],
@@ -746,27 +955,45 @@ public struct ManagedComputerUseMCP: Sendable {
                 "properties": [
                     "target_pid": ["type": "integer"],
                     "target_window_id": ["type": "integer"],
-                    "goal": ["type": "string"],
-                    "verification": ["type": "array", "items": ["type": "string"], "description": "Criteria that must all be visibly true before SUBTASK_COMPLETE."],
+                    "browser": ["type": "boolean", "default": false, "description": "Work in the owned Chrome tab instead of a window."],
+                    "url": ["type": "string", "description": "With browser: open this page first."],
+                    "goal": ["type": "string", "description": "What to reach, in one sentence. Text in double quotes may be typed as it is."],
+                    "verification": ["type": "array", "maxItems": Subtask.maximumCriteria, "items": ["type": "string"], "description": "Criteria that must all be visibly true before SUBTASK_COMPLETE; the goal itself when left out."],
                     "constraints": ["type": "array", "items": ["type": "string"]],
-                    "inputs": ["type": "object", "description": "Named literal values (string, number or boolean) the loop may type; the model never invents text."],
+                    "inputs": ["type": "object", "description": "Named literal values (string, number or boolean) the loop may type; the model never invents text. Name each after its field: the model sees the names. Those neither typed nor used in another way are listed in inputs_not_typed."],
                     "max_actions": ["type": "integer", "minimum": 1, "description": "Action budget; default 30."],
                     "shortcuts": ["type": "object", "description": "Extra chords such as {\"MOD+S\": \"Save the document\"} mapped to a description.", "additionalProperties": ["type": "string"]],
                     "allowed_risks": ["type": "array", "items": ["type": "string", "enum": ["delete", "send", "purchase", "close"]]],
-                    "secret_inputs": ["type": "array", "items": ["type": "string"], "description": "Keys of inputs whose values are typed but redacted from the model, results and logs."],
+                    "secret_inputs": ["type": "array", "items": ["type": "string"], "description": "Keys of inputs whose values are typed but redacted from the model, results and logs. The model sees the key."],
                     "min_confidence": ["type": "number"],
                     "min_margin": ["type": "number"],
                     "dry_run": ["type": "boolean", "description": "Stop with DRY_RUN and planned_action after the first validated decision."],
                     "log_path": ["type": "string", "description": "Append one redacted JSONL line per decision."],
                 ],
-                "required": ["target_pid", "target_window_id", "goal", "verification"],
+                "required": ["target_pid", "target_window_id", "goal"],
+            ]
+        case "wait_for":
+            return [
+                "type": "object",
+                "properties": [
+                    "browser": ["type": "boolean", "default": false, "description": "Wait on the owned Chrome tab instead of a window."],
+                    "target_pid": ["type": "integer"], "target_window_id": ["type": "integer"],
+                    "text": ["type": "string", "description": "This is shown; a|b for alternatives."],
+                    "text_gone": ["type": "string", "description": "This is no longer shown, for example Loading."],
+                    "title_contains": ["type": "string", "description": "With target_app, also waits for a window with this title to open."],
+                    "url_contains": ["type": "string"],
+                    "window_exists": ["type": "boolean", "description": "false waits for the window to close; with target_app and title_contains, the one with that title."],
+                    "stable": ["type": "boolean", "description": "true waits until nothing changed for \(WaitFor.Stillness.seconds) s, for example an answer being written."],
+                    "criteria": ["type": "array", "minItems": 1, "maxItems": 8, "items": ["type": "string", "maxLength": 200], "description": "Plain-language checks the decision model answers, for what no exact text tells."],
+                    "timeout_seconds": ["type": "number", "minimum": 0, "maximum": WaitFor.maximumSeconds, "default": WaitFor.defaultSeconds],
+                ],
             ]
         case "get_ui_tree":
             return [
                 "type": "object",
                 "properties": targeting.merging([
                     "ocr": ["type": "string", "enum": ["auto", "always", "never"]],
-                    "query": ["type": "string", "description": "Case-insensitive substring of a role, title, description, value or identifier; a|b for alternatives. Keeps matching rows and their ancestors."],
+                    "query": ["type": "string", "description": "Case-insensitive substring of a role, title, description, value or identifier; a|b for alternatives. Keeps matching rows and their ancestors. When no row contains it, the decision model looks for the closest in meaning."],
                     "max_elements": ["type": "integer", "minimum": 1, "maximum": UITreeRows.maximumElements, "default": UITreeRows.defaultMaxElements],
                     "format": ["type": "string", "enum": ["rows", "json"], "default": "rows"],
                 ]) { _, new in new },
