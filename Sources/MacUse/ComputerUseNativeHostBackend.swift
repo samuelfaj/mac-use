@@ -2647,10 +2647,14 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         /// stop observing while the stdio host is blocked. Keep the native tap
         /// on its own thread/run loop instead. A listen-only tap never changes
         /// the event stream and the source-user-data tag remains fail-closed.
-        private final class ActivityTap: @unchecked Sendable {
+        /// Every input event of the session wakes this process while the tap exists, so it starts at the first
+        /// use and goes away when `idleSeconds` pass without another.
+        final class ActivityTap: @unchecked Sendable {
             private let monitor: ComputerUseNativeActivityMonitor
+            private let idleSeconds: TimeInterval
             private let lock = NSLock()
             private var started = false
+            private var lastUse: UInt64 = 0
             private var available = false
             private var armedAtNanoseconds: UInt64?
             private var shouldStop = false
@@ -2658,8 +2662,9 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
             private var tap: CFMachPort?
             private var readiness: DispatchGroup?
 
-            init(monitor: ComputerUseNativeActivityMonitor) {
+            init(monitor: ComputerUseNativeActivityMonitor, idleSeconds: TimeInterval = 60) {
                 self.monitor = monitor
+                self.idleSeconds = idleSeconds
             }
 
             deinit {
@@ -2679,6 +2684,7 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
 
             private func startTapIfNeeded() {
                 lock.lock()
+                lastUse = DispatchTime.now().uptimeNanoseconds
                 if started {
                     let readiness = self.readiness
                     lock.unlock()
@@ -2772,14 +2778,26 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
                 armedAtNanoseconds = DispatchTime.now().uptimeNanoseconds
                 lock.unlock()
                 ready.leave()
-                CFRunLoopRun()
-                CFRunLoopRemoveSource(loop, source, .commonModes)
+                var ended = false
+                while let seconds = secondsLeft(ended: ended) {
+                    ended = CFRunLoopRunInMode(.defaultMode, seconds, false) == .finished
+                }
                 CGEvent.tapEnable(tap: eventTap, enable: false)
+                CFRunLoopRemoveSource(loop, source, .commonModes)
+                CFMachPortInvalidate(eventTap)
+            }
+
+            /// Nil ends this tap in the same step, so that a use from then on starts another one.
+            private func secondsLeft(ended: Bool) -> TimeInterval? {
                 lock.lock()
+                defer { lock.unlock() }
+                let unused = TimeInterval(DispatchTime.now().uptimeNanoseconds - lastUse) / 1_000_000_000
+                if !ended, !shouldStop, unused < idleSeconds { return idleSeconds - unused }
+                started = false
+                available = false
                 tap = nil
                 runLoop = nil
-                available = false
-                lock.unlock()
+                return nil
             }
 
             private static let eventTapCallback: CGEventTapCallBack = { _, type, event, refcon in
@@ -2844,10 +2862,6 @@ public final class ComputerUseNativeHostBackend: ComputerUseToolBackend, @unchec
         public static func observedUserActivity(target: ComputerUseNativeHostTarget) -> ComputerUseNativeUserActivity {
             guard activityTap.startWithoutWaiting() else { return .unknown }
             return activityMonitor.activity(for: target)
-        }
-
-        public static func warmUpActivityMonitor() {
-            _ = activityTap.startWithoutWaiting()
         }
 
         public static func activityMonitoringAvailable() -> Bool {

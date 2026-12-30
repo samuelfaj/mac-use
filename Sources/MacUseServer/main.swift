@@ -28,10 +28,6 @@ struct MacUseServer {
         let handler = ManagedComputerUseMCP()
         // A hung app holds each Accessibility call for 6 s by default; cap it at 2 s.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
-        // Warm the activity tap and decision connection off the stdin path.
-        DispatchQueue.global(qos: .utility).async {
-            ComputerUseNativeHostBackend.NativePlatform.warmUpActivityMonitor()
-        }
         TypeSafeJevTransport.prewarmConnection()
         Task.detached {
             let requests = SerialRequests(handle: { await handler.handle($0) },

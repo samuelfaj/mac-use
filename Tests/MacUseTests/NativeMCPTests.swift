@@ -1447,6 +1447,43 @@ final class NativeMCPTests: XCTestCase {
         XCTAssertEqual(quick.stopRequestCount(), 1)
     }
 
+    func testInputTapExistsOnlyWhileItIsUsed() throws {
+        // WHY: the tap wakes the process at every mouse move of the session. Servers stay open for days after their
+        // last action, and 17 of them cost a quarter of a core while the pointer moved.
+        guard CGPreflightListenEventAccess() else { throw XCTSkip("macOS does not let this process watch input") }
+        func taps() -> Set<UInt32> {
+            var count: UInt32 = 0
+            CGGetEventTapList(0, nil, &count)
+            var list = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+            CGGetEventTapList(count, &list, &count)
+            return Set(list.prefix(Int(count)).filter { $0.tappingProcess == getpid() }.map(\.eventTapID))
+        }
+        func waitUntilGone(_ tap: Set<UInt32>) -> Bool {
+            let deadline = Date().addingTimeInterval(5)
+            while !taps().isDisjoint(with: tap), Date() < deadline { usleep(50_000) }
+            return taps().isDisjoint(with: tap)
+        }
+        let others = taps()
+        let subject = ComputerUseNativeHostBackend.NativePlatform.ActivityTap(monitor: .init(), idleSeconds: 1)
+        XCTAssertTrue(taps().subtracting(others).isEmpty, "creating the monitor watches nothing yet")
+
+        _ = subject.startWithoutWaiting()
+        let first = taps().subtracting(others)
+        XCTAssertEqual(first.count, 1)
+        for _ in 0..<4 {
+            usleep(400_000)
+            _ = subject.startWithoutWaiting()
+        }
+        XCTAssertTrue(first.isSubset(of: taps()), "each use keeps it for another idle period")
+        XCTAssertTrue(waitUntilGone(first), "it goes away once nothing uses it")
+
+        _ = subject.startWithoutWaiting()
+        let second = taps().subtracting(others)
+        XCTAssertEqual(second.count, 1, "the next use starts another one")
+        XCTAssertTrue(second.isDisjoint(with: first))
+        XCTAssertTrue(waitUntilGone(second))
+    }
+
     func testAXWindowMergeUsesFallbacksOnlyWhenPrimaryIsEmpty() {
         // Some apps return an empty AXWindows list; fallbacks must not duplicate or replace real windows.
         let merged = ComputerUseNativeHostBackend.NativePlatform.mergeWindows(
